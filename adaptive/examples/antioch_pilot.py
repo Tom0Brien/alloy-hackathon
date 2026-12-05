@@ -8,7 +8,10 @@ import sys
 from pathlib import Path
 
 
-def runtime_layout(metrics, asset, version, spec):
+from adaptive.adapters.feedback import reported_insertions
+
+
+def runtime_layout(metrics, asset, version, spec, inserted=()):
     """Compare reported starts (after simulator settling) with the bound scene in metres."""
     expected = [[*c.position, spec.desk.height + c.height / 2] for c in spec.cans]
     records = metrics.get("cans") or []
@@ -19,10 +22,14 @@ def runtime_layout(metrics, asset, version, spec):
              and all(isinstance(p, list) and len(p) == 3 and
                      all(type(x) in (float, int) and math.isfinite(x) for x in p)
                      and math.dist(p, q) <= 0.002 for p, q in zip(starts, expected)))
-    return dict(verified=valid, tolerance_m=0.002, expected_start_m=expected, observed_start_m=starts)
+    check = dict(verified=valid, tolerance_m=0.002, expected_start_m=expected, observed_start_m=starts)
+    if inserted:
+        check.update(expected_insertions=list(inserted), reported_clutter=metrics.get("clutter"),
+                     verified=valid and reported_insertions(metrics, inserted))
+    return check
 
 
-def check_stage(usd, spec):
+def check_stage(usd, spec, changes=()):
     from pxr import Usd, UsdGeom, UsdPhysics, UsdUtils
     layers, assets, missing = UsdUtils.ComputeAllDependencies(str(usd))
     if len(layers) != 1 or assets or missing:
@@ -45,6 +52,19 @@ def check_stage(usd, spec):
         for obj in roles.get(role, []):
             if not any(p.HasAPI(UsdPhysics.CollisionAPI) for p in Usd.PrimRange(obj)):
                 raise ValueError(f"{usd.name}: missing collision geometry at {obj.GetPath()}")
+    for edit in changes:
+        if edit["field"] != "add_obstacle":
+            continue
+        from adaptive.enrichment import bounds_for
+        key = edit["entity"]
+        blocks = [b for b in spec.clutter if b.name == key]
+        if len(blocks) != 1:
+            raise ValueError(f"{usd.name}: inserted clutter {key} missing or ambiguous")
+        from adaptive.adapters.enrichment import verify_block
+        verify_block(stage, blocks[0])
+        lo, hi = bounds_for(edit["value"])
+        if math.dist(lo, blocks[0].min) > 1e-6 or math.dist(hi, blocks[0].max) > 1e-6:
+            raise ValueError(f"{usd.name}: inserted box {key} disagrees with realised geometry")
     targets = sorted(roles.get("target", []), key=lambda p: p.GetCustomDataByKey("task:index"))
     if [p.GetCustomDataByKey("task:index") for p in targets] != list(range(len(spec.cans))):
         raise ValueError(f"{usd.name}: target index mismatch")
@@ -115,8 +135,9 @@ def main():
         if (key != spec.name or row["scene_asset"] != f"{ASSET_PREFIX}/{key}"
                 or scene_version(usd) != row["scene_version"]):
             raise ValueError(f"export binding mismatch for {key}")
-        check_stage(usd, spec)
-        jobs.append((key, spec, usd, row["scene_asset"], row["scene_version"]))
+        check_stage(usd, spec, row["changes"])
+        inserted = [e["entity"] for e in row["changes"] if e["field"] == "add_obstacle"]
+        jobs.append((key, spec, usd, row["scene_asset"], row["scene_version"], inserted))
     if len(jobs) != len({job[0] for job in jobs}):
         raise ValueError("duplicate environment ID")
     print(f"Verified {len(jobs)} standalone USDs, hashes, task roles, robot bindings and target poses/colliders.")
@@ -133,12 +154,16 @@ def main():
     results = args.results_dir.resolve() if args.results_dir else folder / "results"
     results.mkdir(parents=True, exist_ok=True)
     os.chdir(root)
-    for key, spec, usd, asset, version in jobs:
+    for key, spec, usd, asset, version, inserted in jobs:
         destination = results / f"{key}.json"
         if destination.exists():
             saved = json.loads(destination.read_text(encoding="utf-8"))
             if (saved.get("environment_id"), saved.get("policy_version"), saved.get("scene_version")) != (key, revision, version):
                 raise ValueError(f"existing summary binding mismatch for {key}")
+            for run in saved.get("runs", []):
+                if (inserted and str(run.get("outcome", "")).lower().split(".")[-1] in {"passed", "failed"}
+                        and not reported_insertions(run.get("results") or {}, inserted)):
+                    raise ValueError(f"cached run lacks runtime insertion evidence for {key}; review the owner artifacts")
             continue
         with antioch.Client() as client:
             client.asset.push(usd, name=asset, version=version, description=f"Adaptive evaluation {key}")
@@ -148,15 +173,20 @@ def main():
         outcome = str(gate.outcome).lower().split(".")[-1]
         evidence = dict(run_id=gate.scenario_run_id, outcome=outcome, results=gate.results or {})
         bound = (evidence["results"].get("scene_asset"), evidence["results"].get("scene_version")) == (asset, version)
-        if outcome == "passed" and bound:
+        visible = reported_insertions(evidence["results"], inserted)
+        if outcome == "passed" and bound and visible:
             summary = evaluate(spec.scenario, asset, version, 1, 0.0, "15m", ["spread"])
             for run in summary["runs"]:
-                run["layout_check"] = runtime_layout(run.get("results") or {}, asset, version, spec)
+                run["layout_check"] = runtime_layout(run.get("results") or {}, asset, version, spec, inserted)
         else:
             # A measured failing scene check is a geometry failure. An engine crash is unscorable.
             measured = "target_moves_m" in evidence["results"] or any(
                 c.get("passed") is False for c in evidence["results"].get("checks", []))
             status = "invalid_environment" if outcome == "failed" and measured and bound else "error"
+            if inserted and bound and outcome == "passed" and not visible:
+                status = "unmatched_layout"
+            elif inserted and bound and outcome == "failed":
+                status = "scene_check_failed"  # Preserve the gate diagnostics for independent attribution.
             summary = dict(status=status, success=None, scene_asset=asset, scene_version=version)
         summary["scene_check"] = evidence
         summary.update(environment_id=key, policy_version=revision, source="Antioch fixed-policy run")

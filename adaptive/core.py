@@ -45,10 +45,10 @@ def check_recipe(scene, recipe):
     return cap
 
 
-def realise(scene, factor=None, value=None):
+def realise(scene, factor=None, value=None, *, placement_audit=None):
     if factor is not None and scene.capabilities[factor]["op"] == "add_obstacle":
         from adaptive.enrichment import place
-        return place(scene, factor, value)
+        return place(scene, factor, value, placement_audit)
     entities = deepcopy(scene.entities)
     changes = []
     if factor is not None:
@@ -141,6 +141,7 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False, expe
     validate([])
     rng = random.Random(seed)
     rows, rejected = [], Counter()
+    placement_audit = Counter()
     slots = initial_slots(scene, recipes, count) if (initial or experiment) and recipes else {}
     occupied, forbidden = set(seen), set(blocked)
     exhausted = []
@@ -151,7 +152,7 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False, expe
     for index in range(count):
         # Keep a nominal control in the first slot of each group of ten.
         control = index % 10 == 0
-        if experiment and not recipes:
+        if experiment and not recipes and not (index == 0 and experiment.get("nominal_only")):
             break
         arm = varied_index % 2
         repeat = repeats[varied_index % len(repeats)] if repeats else None
@@ -178,7 +179,7 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False, expe
             else:
                 value = rng.uniform(*recipe["range"]) if recipe else None
             try:
-                entities, changes = realise(scene, factor, value)
+                entities, changes = realise(scene, factor, value, placement_audit=placement_audit)
             except PlacementRejected as exc:
                 rejected[str(exc)] += 1
                 if initial and planned and attempt == 0 and planned[2] is not None:
@@ -229,7 +230,8 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False, expe
             raise ValueError(f"could not generate valid instance {index}: {dict(rejected)}")
     return dict(seed=seed, scene_key=scene.key, recipes=deepcopy(recipes), environments=rows,
                 rejections=dict(rejected), sampling="boundary_stratified" if initial else "procedural",
-                rejected_endpoints=missed_endpoints, **({"unfilled_slots": exhausted} if experiment else {}))
+                rejected_endpoints=missed_endpoints, **({"unfilled_slots": exhausted} if experiment else {}),
+                **({"placement_candidates": dict(placement_audit)} if placement_audit else {}))
 
 
 def discover(batch, feedback):

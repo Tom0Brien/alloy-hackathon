@@ -6,7 +6,30 @@ from importlib import import_module
 from pathlib import Path
 
 from adaptive.core import digest, number
-from adaptive.enrichment import bounds_for, domain_capabilities, validate_box, vector
+from adaptive.enrichment import bounds_for, contains, domain_capabilities, trace_hits, validate_box, vector
+
+
+def verify_block(stage, block):
+    from pxr import Usd, UsdGeom, UsdPhysics
+    matches = [p for p in stage.Traverse() if p.GetCustomDataByKey("task:role") == "clutter"
+               and p.GetCustomDataByKey("task:name") == block.name]
+    if len(matches) != 1:
+        raise ValueError(f"simulator compatibility: missing or ambiguous inserted clutter {block.name}")
+    obj = matches[0]
+    image = UsdGeom.Imageable(obj)
+    if (not obj.IsA(UsdGeom.Cube) or not obj.HasAPI(UsdPhysics.CollisionAPI)
+            or not UsdPhysics.CollisionAPI(obj).GetCollisionEnabledAttr().Get()
+            or image.ComputeVisibility() == UsdGeom.Tokens.invisible
+            or image.ComputePurpose() not in (UsdGeom.Tokens.default_, UsdGeom.Tokens.render)):
+        raise ValueError(f"simulator compatibility: inserted box {block.name} needs a visible cube with an enabled collider")
+    parent = obj
+    while parent and not parent.IsPseudoRoot():
+        if parent.HasAPI(UsdPhysics.RigidBodyAPI):
+            raise ValueError(f"simulator compatibility: inserted box {block.name} is dynamic")
+        parent = parent.GetParent()
+    bbox = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render"]).ComputeWorldBound(obj).ComputeAlignedRange()
+    if math.dist(block.min, bbox.GetMin()) > 1e-6 or math.dist(block.max, bbox.GetMax()) > 1e-6:
+        raise ValueError(f"simulator compatibility: inserted box {block.name} has incorrect registered bounds")
 
 
 def stage_geometry(adapter, spec_path):
@@ -125,4 +148,10 @@ def check_edits(scene, changes):
         distance = math.dist(entity["xy"], scene.entities[cap["entity"]]["xy"])
         if not cap["range"][0]-1e-9 <= distance <= cap["range"][1]+1e-9:
             raise ValueError("domain: realised centre distance outside permitted range")
-        occupied.append(validate_box(entity, geometry, cap, occupied))
+        bbox = validate_box(entity, geometry, cap, occupied)
+        ref = scene.context.get("successful_reference")
+        if ref and contains(*bbox, ref["initial_hand"]):
+            raise ValueError("physical: measured initial hand position inside box")
+        if cap["region"] == "observed_hand_samples" and not trace_hits(scene, entity):
+            raise ValueError("evidence: realised box misses its verified trajectory region")
+        occupied.append(bbox)

@@ -121,6 +121,7 @@ def normalise_feedback(raw):
                                 task=run.get("task", raw.get("task")), source=raw.get("source", "unspecified"),
                                 feasibility_evidence=witnesses(metrics, run, raw),
                                 controller_mode=metrics.get("drop_pattern", run.get("drop_pattern")),
+                                layout_verified=run.get("layout_check", {}).get("verified"),
                                 status=status, success=success, reasons=run.get("failures"),
                                 run_id=run.get("run_id"), metrics=metrics))
             records[-1].update(scene_asset=metrics.get("scene_asset", raw.get("scene_asset")),
@@ -144,6 +145,12 @@ def normalise_feedback(raw):
                  status=status, success=success if status == "completed" and type(success) is bool else None,
                  reasons=raw.get("reasons"), metrics=raw.get("metrics"), controller_mode=raw.get("controller_mode"),
                  run_id=raw.get("run_id"), scene_asset=raw.get("scene_asset"), scene_version=raw.get("scene_version")))]
+
+
+def reported_insertions(metrics, names):
+    # The controller reports task:name@USD_prim_name for each discovered protected box.
+    labels = metrics.get("clutter")
+    return not names or (isinstance(labels, list) and all(f"{k}@{k}" in labels for k in names))
 
 
 def join_team_results(batch, rows):
@@ -176,6 +183,10 @@ def join_team_results(batch, rows):
     for row in rows:
         env = by_id.get(row.get("environment_id"))
         if env:
+            inserted = [e["entity"] for e in env.get("changes", []) if e["field"] == "add_obstacle"]
+            if (row.get("source") == "Antioch fixed-policy run" and row.get("status") == "completed"
+                    and not reported_insertions(row.get("metrics") or {}, inserted)):
+                row.update(status="unmatched_layout", success=None, binding_issue="missing runtime inserted clutter")
             if batch.get("task") and row.get("task") not in (None, batch["task"]):
                 raise ValueError("result task differs from manifest")
             row["task"] = batch.get("task") or row.get("task")

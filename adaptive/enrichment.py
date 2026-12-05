@@ -54,6 +54,32 @@ def domain_capabilities(scene, domain, geometry):
     return caps
 
 
+def add_reference_regions(scene, reference):
+    scene.context["successful_reference"] = reference
+    additions = {}
+    for key, cap in scene.capabilities.items():
+        if cap["op"] != "add_obstacle":
+            continue
+        x, y = scene.entities[cap["entity"]]["xy"]
+        pad = math.hypot(*cap["size_m"][:2])/2
+        top = scene.context["enrichment_geometry"]["top_z_m"] + cap["size_m"][2]
+        if any(s[3] <= top and cap["range"][0]-pad <= math.hypot(s[1]-x,s[2]-y) <= cap["range"][1]+pad
+               for s in reference["samples"]):
+            additions[f"{key}/trace-{reference['sha256'][:16]}"] = dict(cap, region="observed_hand_samples",
+                                                                       reference_sha256=reference["sha256"])
+    scene.capabilities.update(additions)
+    return len(additions)
+
+
+def contains(lo, hi, xyz):
+    return all(a <= v <= b for a,v,b in zip(lo,xyz,hi,strict=True))
+
+
+def trace_hits(scene, entity):
+    lo, hi = bounds_for(entity)
+    return [s for s in scene.context["successful_reference"]["samples"] if contains(lo,hi,s[1:])]
+
+
 def bounds_for(entity):
     x, y = entity["xy"]
     a, b = (v/2 for v in entity["size"])
@@ -83,7 +109,7 @@ def validate_box(entity, geometry, cap, occupied):
     return lo, hi
 
 
-def place(scene, factor, distance):
+def place(scene, factor, distance, audit=None):
     cap = scene.capabilities[factor]
     geometry = scene.context["enrichment_geometry"]
     if not number(distance) or not cap["range"][0] <= distance <= cap["range"][1]:
@@ -91,6 +117,17 @@ def place(scene, factor, distance):
     anchor = scene.entities[cap["entity"]]["xy"]
     rng = random.Random(digest([scene.key, factor, distance]))
     occupied = list(geometry["occupied"])
+    trace = scene.context.get("successful_reference") if cap["region"] == "observed_hand_samples" else None
+    angles = []
+    if trace is not None:
+        pad = math.hypot(*cap["size_m"][:2])/2
+        top = geometry["top_z_m"] + cap["size_m"][2]
+        for _, x, y, z in trace["samples"]:
+            dx, dy = x-anchor[0], y-anchor[1]
+            if z <= top and abs(math.hypot(dx,dy)-distance) <= pad:
+                angles.append(math.atan2(dy,dx))
+        if not angles:
+            raise PlacementRejected("evidence: no measured hand sample at requested radius and height")
     entities, changes = deepcopy(scene.entities), []
     for slot in range(cap["count"]):
         key = "enrich_" + digest([scene.key, cap["support"], cap["asset"], slot])[:16]
@@ -101,12 +138,24 @@ def place(scene, factor, distance):
                       asset=cap["asset"], source=cap["asset_source"])
         for _ in range(48):
             angle = rng.uniform(-math.pi, math.pi)
+            if angles:
+                half_angle = math.atan2(min(cap["size_m"][:2])/2, distance)
+                angle = rng.choice(angles) + rng.uniform(-half_angle, half_angle)
             entity["xy"] = [anchor[0]+distance*math.cos(angle), anchor[1]+distance*math.sin(angle)]
             try:
                 bbox = validate_box(entity, geometry, cap, occupied)
+                reference = scene.context.get("successful_reference")
+                if reference and contains(*bbox, reference["initial_hand"]):
+                    raise PlacementRejected("physical: measured initial hand position inside box")
+                if trace is not None and not trace_hits(scene, entity):
+                    raise PlacementRejected("evidence: require a measured hand sample inside the box")
             except PlacementRejected as exc:
                 reason = str(exc)
+                if audit is not None:
+                    audit[reason] += 1
                 continue
+            if audit is not None:
+                audit["accepted box"] += 1
             occupied.append(bbox)
             entities[key] = entity
             changes.append(dict(entity=key, field="add_obstacle", factor=factor, value=entity))

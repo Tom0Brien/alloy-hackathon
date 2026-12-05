@@ -12,7 +12,7 @@ from pathlib import Path
 
 from adaptive.core import Scene, digest, number
 from adaptive.spatial import separation_factors
-from adaptive.adapters.enrichment import check_edits
+from adaptive.adapters.enrichment import check_edits, verify_block
 from adaptive.enrichment import bounds_for
 from adaptive.adapters.calibration import calibrated_input, finish_ingest
 
@@ -145,7 +145,7 @@ class SceneAdapter:
             try:
                 spec = self.reader(raw)
             except ValueError as exc:
-                if any(edit["field"] == "add_obstacle" for edit in changes):
+                if changes and "enrichment_domain" in self.scene.context:
                     raise ValueError(f"simulator compatibility: {exc}") from exc
                 raise
             if getattr(self, "round_support", False):
@@ -203,13 +203,13 @@ def team_usda_writer(spec_path, adapter):
 
     def write(raw, path):
         spec = adapter.reader(raw)
+        new_blocks = spec.clutter[len(adapter.raw.get("clutter", [])):]
         if hasattr(adapter, "capture_layer"):
             from pxr import Gf, Sdf, Usd
             layer = Sdf.Layer.CreateAnonymous(".usda")
             layer.TransferContent(adapter.capture_layer)
             stage = Usd.Stage.Open(layer)
             stage.GetDefaultPrim().SetCustomDataByKey("task:spec_name", spec.name)
-            new_blocks = spec.clutter[len(adapter.raw.get("clutter", [])):]
             if new_blocks:
                 from dataclasses import replace
                 builder.add_blocks(stage, replace(spec, clutter=new_blocks, obstacles=()))
@@ -223,6 +223,8 @@ def team_usda_writer(spec_path, adapter):
                     target.GetAttribute("physics:mass").Set(spec.cans[i].mass)
         else:
             stage = builder.build_stage(spec)
+        for block in new_blocks:
+            verify_block(stage, block)
         path.write_bytes(stage.GetRootLayer().ExportToString().encode("utf-8"))
         return dict(scene_asset=f"{runner.ASSET_PREFIX}/{spec.name}", scene_version=builder.scene_version(path))
     return write
