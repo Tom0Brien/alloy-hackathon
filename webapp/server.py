@@ -481,7 +481,7 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("Provide one to six JPEG frames.")
                 key = api_key()
                 if not key:
-                    return self.reply(503, {"error": "Building a scene from video needs an OpenAI key in the .env file. Try the sample desk meanwhile."})
+                    return self.reply(503, {"error": "Building a scene from video needs an OpenAI key in the .env file. Try the sample scene meanwhile."})
                 result = reconstruct(images, desk_reference(body.get("reference", {})), key)
             elif self.path == "/check":
                 result = check_scene(body)

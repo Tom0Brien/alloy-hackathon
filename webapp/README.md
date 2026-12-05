@@ -3,7 +3,7 @@
 One page that runs the whole pipeline up to (not including) Alloy training:
 
 1. **Capture** — pick a walkaround video or a photo. Frames are sampled in the browser and reconstructed into a
-   tabletop scene by the capture tool's OpenAI vision step (`capture/overlay_server.py`). **Try a sample desk**
+   tabletop scene by the capture tool's OpenAI vision step (`capture/overlay_server.py`). **Try a sample scene**
    skips this step and needs no key.
 2. **Layout** — the 3D editor from `capture/overlay`: drag objects or type X, Y and yaw. Every edit is
    re-checked for overlaps and support. **Download USD** exports through the shared `capture/usd_export.js`.

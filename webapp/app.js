@@ -7,8 +7,8 @@ const MOBILE = {compact_franka: 35, ridgeback_franka: 65};  // footprint radius 
 const COLORS = {desk: [181, 150, 104], target: [226, 92, 52], clutter: [112, 132, 160], bin: [58, 156, 104],
   robot: [62, 68, 82], floor: [226, 228, 222], leg: [140, 112, 78]};
 const ROBOTS = {
-  franka_pedestal: {name: 'Arm on a stand', blurb: 'A fixed arm beside the desk. Reaches about 85 cm.', icon: 'stand'},
-  compact_franka: {name: 'Compact mobile robot', blurb: 'Drives up to the desk. Fits tight spaces.', icon: 'compact'},
+  franka_pedestal: {name: 'Arm on a stand', blurb: 'A fixed arm beside the work surface. Reaches about 85 cm.', icon: 'stand'},
+  compact_franka: {name: 'Compact mobile robot', blurb: 'Drives up to the work surface. Fits tight spaces.', icon: 'compact'},
   ridgeback_franka: {name: 'Large mobile robot', blurb: 'A bigger base for open rooms and floor bins.', icon: 'large'},
 };
 const S = {step: 1, images: [], scene: null, meshes: null, groups: null, rootOf: new Map(), active: null, blocked: true,
@@ -98,7 +98,7 @@ $('source').onchange = async () => {
     }
     $('generate').disabled = false;
     status(S.openai ? `${S.images.length} frame(s) ready. Build your scene when you're ready.`
-      : 'Building a scene from video needs an OpenAI key in the .env file. You can try the sample desk meanwhile.', !S.openai);
+      : 'Building a scene from video needs an OpenAI key in the .env file. You can try the sample scene meanwhile.', !S.openai);
   } catch (e) { if (version === captureVersion) status(e.message, true); }
 };
 function status(text, bad) { $('status').textContent = text; $('status').classList.toggle('bad', !!bad); }
@@ -148,7 +148,7 @@ function loadScene(result, source) {
   for (const root of targets()) if (!reachable(root)) S.roles.set(root, 'clutter');
   choose(S.groups.keys().next().value);
   finishCheck(result);
-  $('sceneSummary').textContent = `We found ${S.groups.size} object${S.groups.size === 1 ? '' : 's'} on a ${S.scene.desk_width_cm} × ${S.scene.desk_depth_cm} cm desk.`;
+  $('sceneSummary').textContent = `We found ${S.groups.size} object${S.groups.size === 1 ? '' : 's'} on a ${S.scene.desk_width_cm} × ${S.scene.desk_depth_cm} cm surface.`;
   status('');
   renderRoles();
   go(2);
@@ -348,8 +348,8 @@ function setMode(mode) {
   document.querySelectorAll('.tasksteps li').forEach(li => li.classList.toggle('on', li.dataset.mode === mode));
   $('roles').hidden = mode !== 'target';
   $('modeHint').textContent = {target: 'Click objects in the picture, or pick them here.',
-    bin: `Click on the ${S.binSurface === 'floor' && mobile() ? 'floor' : 'desk'} where the bin should go. You can drag it afterwards.`,
-    robot: mobile() ? 'Click on the floor where the robot starts. You can drag it afterwards.' : 'Click beside the desk edge where the stand goes.'}[mode];
+    bin: `Click on the ${S.binSurface === 'floor' && mobile() ? 'floor' : 'work surface'} where the bin should go. You can drag it afterwards.`,
+    robot: mobile() ? 'Click on the floor where the robot starts. You can drag it afterwards.' : 'Click beside the edge of the work surface where the stand goes.'}[mode];
   hint();
 }
 document.querySelectorAll('.tasksteps li > button').forEach(b => b.onclick = () => setMode(b.parentElement.dataset.mode));
@@ -382,16 +382,16 @@ function taskChecks() {
   const out = [], t = targets();
   const pts = t.map(r => { const p = S.groups.get(r).find(o => o.name === r) || S.groups.get(r)[0]; return [pretty(r), toScene([p.x, p.y])]; });
   $('targetInfo').textContent = t.length ? list(t.map(pretty)) : 'Nothing selected yet';
-  $('binInfo').textContent = S.bin ? `Placed on the ${S.binSurface}` : 'Automatic: the nearest clear spot';
-  $('robotInfo').textContent = S.robotPlaced ? 'Placed' : (mobile() ? 'Automatic: on the floor nearby' : 'Automatic: beside the desk');
+  $('binInfo').textContent = S.bin ? `Placed on the ${S.binSurface === 'floor' ? 'floor' : 'work surface'}` : 'Automatic: the nearest clear spot';
+  $('robotInfo').textContent = S.robotPlaced ? 'Placed' : (mobile() ? 'Automatic: on the floor nearby' : 'Automatic: beside the work surface');
   if (!t.length) out.push('Pick at least one object for the robot to move.');
   if (S.blocked) out.push('Some objects overlap. Go back to Adjust and drag them apart.');
   const bin = S.bin && toScene(S.bin), pose = toScene(S.robotPose);
   if (!mobile()) {
     if (S.robotPlaced) {
       const gap = Math.max(Math.abs(pose[0]) - hx, Math.abs(pose[1]) - hy) - .125;
-      if (gap < 0) out.push('The stand is on the desk. Move it beside an edge.');
-      else if (gap > .2) out.push(`The stand is ${Math.round(gap * 100)} cm from the desk. Keep it within 20 cm.`);
+      if (gap < 0) out.push('The stand is on the work surface. Move it beside an edge.');
+      else if (gap > .2) out.push(`The stand is ${Math.round(gap * 100)} cm from the edge. Keep it within 20 cm.`);
     }
     for (const [name, p] of pts) {
       const r = Math.hypot(p[0] - pose[0], p[1] - pose[1]);
@@ -399,7 +399,7 @@ function taskChecks() {
       else if (r < .25) out.push(`${name} is too close to the arm to pick up.`);
     }
     if (bin) {
-      if (Math.abs(bin[0]) > hx - .131 || Math.abs(bin[1]) > hy - .131) out.push('The bin has to sit fully on the desk.');
+      if (Math.abs(bin[0]) > hx - .131 || Math.abs(bin[1]) > hy - .131) out.push('The bin has to sit fully on the work surface.');
       if (Math.hypot(bin[0] - pose[0], bin[1] - pose[1]) > .85) out.push('The bin is out of the arm\'s reach.');
       for (const [root, parts] of S.groups) for (const o of parts) {
         const yaw = o.yaw * Math.PI / 180, ex = (Math.abs(Math.cos(yaw)) * o.width + Math.abs(Math.sin(yaw)) * o.depth) / 200,
@@ -410,14 +410,14 @@ function taskChecks() {
   } else {
     const radius = MOBILE[S.robot] / 100;
     const gap = Math.hypot(Math.max(0, Math.abs(pose[0]) - hx), Math.max(0, Math.abs(pose[1]) - hy));
-    if (S.robotPlaced && gap < radius) out.push(`The robot needs ${Math.round(radius * 100)} cm of space from the desk to start.`);
+    if (S.robotPlaced && gap < radius) out.push(`The robot needs ${Math.round(radius * 100)} cm of space from the work surface to start.`);
     for (const [name, p] of pts) {
       const edge = Math.min(hx - Math.abs(p[0]), hy - Math.abs(p[1]));
-      if (edge > .3) out.push(`${name} is ${Math.round(edge * 100)} cm in from the edge. The arm reaches 30 cm across the desk.`);
+      if (edge > .3) out.push(`${name} is ${Math.round(edge * 100)} cm in from the edge. The arm reaches 30 cm in from an edge.`);
     }
     if (bin && S.binSurface === 'floor') {
       const g = Math.hypot(Math.max(0, Math.abs(bin[0]) - hx - .16), Math.max(0, Math.abs(bin[1]) - hy - .16));
-      if (g < .25) out.push('Put a floor bin at least 25 cm away from the desk.');
+      if (g < .25) out.push('Put a floor bin at least 25 cm away from the work surface.');
     }
   }
   $('taskIssues').replaceChildren(...(out.length ? out : ['Ready to test.']).map(text => {
@@ -451,7 +451,8 @@ function sidecar() {
 function targetName(i) { const t = targets(); return t[i] ? pretty(t[i]) : `Object ${i + 1}`; }
 function plainProblem(text) {
   return String(text).replace(/^.*REJECTED:\s*/s, '').replace(/^derived task is not a fair test:\s*/, '')
-    .replace(/\bcans? (\d+)/g, (_, i) => targetName(+i)).replace(/^\w/, c => c.toUpperCase());
+    .replace(/\bcans? (\d+)/g, (_, i) => targetName(+i)).replace(/\bdesk top\b|\bdesk\b/g, 'work surface')
+    .replace(/^\w/, c => c.toUpperCase());
 }
 const specCache = new Map();
 async function loadSpec(path) {

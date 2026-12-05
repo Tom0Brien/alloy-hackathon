@@ -29,8 +29,8 @@
   <section id="stage">
     <label id="drop" class="drop">
       <input id="source" type="file" accept="video/*,image/*">
-      <strong>Drop a video of your desk</strong>
-      <span>or click to choose one. A slow 10–20 second walk around the desk works best. A single photo also works.</span>
+      <strong>Drop a video of your space</strong>
+      <span>or click to choose one. Any flat work surface: a desk, workbench, kitchen counter, shelf or table. A slow 10–20 second walk around it works best; a single photo also works.</span>
     </label>
     <div id="thumbs" class="thumbs"></div>
     <canvas id="view" hidden></canvas>
@@ -45,9 +45,9 @@
     <!-- 1 Scan -->
     <div class="pane" data-pane="1">
       <h1>Will a robot work in your space?</h1>
-      <p class="lead">Film your desk, tell us what needs moving, and watch a robot try it in simulation, on your layout and on harder versions of it.</p>
+      <p class="lead">Film the space, choose what needs moving and where it goes, then watch a robot try it in simulation, on your layout and on harder versions of it.</p>
       <details class="more">
-        <summary>Know your desk size? (optional)</summary>
+        <summary>Know the surface size? (optional)</summary>
         <div class="row3">
           <label>Width (cm)<input id="width" type="number" min="20" max="400" step="1"></label>
           <label>Depth (cm)<input id="depth" type="number" min="20" max="300" step="1"></label>
@@ -56,7 +56,7 @@
       </details>
       <div class="actions">
         <button id="generate" class="primary" disabled>Build my scene</button>
-        <button id="example" type="button" class="quiet">Try a sample desk</button>
+        <button id="example" type="button" class="quiet">Try a sample scene</button>
       </div>
       <p id="status" class="status"></p>
     </div>
@@ -75,7 +75,7 @@
           <label>Turn (°)<input id="angle" type="number" step="1"></label>
         </div>
       </details>
-      <label>Desk height (cm)<input id="deskHeight" type="number" min="30" max="110" step="1" value="74"></label>
+      <label>Surface height from the floor (cm)<input id="deskHeight" type="number" min="30" max="110" step="1" value="74"></label>
       <p id="issues" class="note"></p>
       <div class="actions">
         <button class="primary next" data-next="3">Looks right</button>
@@ -99,7 +99,7 @@
         </li>
         <li data-mode="bin">
           <button type="button"><b>Where should it go?</b><span id="binInfo"></span></button>
-          <label id="binSurfaceRow" hidden>Bin goes on the<select id="binSurface"><option value="floor">floor</option><option value="desk">desk</option></select></label>
+          <label id="binSurfaceRow" hidden>Bin goes on the<select id="binSurface"><option value="floor">floor</option><option value="desk">work surface</option></select></label>
         </li>
         <li data-mode="robot">
           <button type="button"><b>Where does the robot start?</b><span id="robotInfo"></span></button>
