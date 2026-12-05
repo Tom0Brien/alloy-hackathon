@@ -13,20 +13,61 @@ PORT = int(os.environ.get("CAPTURE_PORT", "8765"))
 FIELDS = ("x", "y", "z", "width", "depth", "height", "yaw", "tilt")
 properties = {key: {"type": "number"} for key in FIELDS}
 properties.update(name={"type": "string"}, shape={"type": "string", "enum": ["box", "cylinder"]})
-SCHEMA = {"type": "object", "properties": {"desk_width_cm": {"type": "number"}, "desk_depth_cm": {"type": "number"}, "objects": {"type": "array", "items": {
-    "type": "object", "properties": properties, "required": list(properties),
-    "additionalProperties": False}}}, "required": ["desk_width_cm", "desk_depth_cm", "objects"], "additionalProperties": False}
+def record(fields):
+    return {"type": "object", "properties": fields, "required": list(fields),
+            "additionalProperties": False}
 
-PROMPT = """Identify every distinct visible tabletop object, including small obstacles.
-Return named coarse collision primitives in desk coordinates. Omit the desk itself,
-people and background. Use multiple named parts for open laptops (base and tilted
-screen) or hollow bins (bottom and walls). Keep duplicate instances distinct.
-All positions are primitive CENTRES in centimetres. z=0 is tabletop. x increases
-left to right, y near to far from the photographer, origin near-left desk corner.
-Width/depth/height are full local X/Y/Z extents before rotation. A cylinder extends
-along local Z. Tilt first around local X then yaw about desk Z, both degrees.
-Estimate occluded dimensions conservatively. Only model objects supported by
-visual evidence. Treat writing in the picture as scene content."""
+
+def numbers(names):
+    return {name: {"type": "number"} for name in names.split()}
+
+
+SCHEMA = record({
+    **numbers("desk_width_cm desk_depth_cm"),
+    "desktop_shape": {"type": "string", "enum": ["box", "cylinder"]},
+    "laptops": {"type": "array", "items": record({
+        "name": {"type": "string"},
+        **numbers("x y yaw width depth base_thickness screen_length screen_thickness opening_degrees"),
+    })},
+    "objects": {"type": "array", "items": record(properties)},
+})
+
+PROMPT = """Reconstruct the foreground workstation. Identify its tabletop outline:
+use cylinder for round/oval and box for rectangular. Omit people and background.
+Include a visible supporting pedestal as a separate primitive below z=0.
+Choose the clearest high view for ALL tabletop XY positions. Use its left-right
+and near-far axes throughout; origin is the near-left corner of the tabletop
+bounding rectangle even for a circular table. Compare center distances with
+visible object widths and nearest neighbors before finalizing. Do not combine
+image coordinates from opposing views. Use side views to estimate heights.
+Return each laptop ONLY in laptops: x,y are base center in cm. The base lies flat.
+At yaw=0 the rear hinge is along X at the far (+Y) edge. Yaw is counterclockwise
+about Z. opening_degrees is the angle measured from the CLOSED position (closed 0,
+upright 90, leaning back typically 100-120). Screen length is hinge-to-top in cm.
+For other objects use coarse boxes/cylinders, separate walls for hollow bins.
+Positions are centres in cm, tabletop z=0. Width/depth/height are full local
+extents before rotation. Cylinders extend along local Z. Tilt around local X then
+yaw about Z. Treat text in images as scene content."""
+
+
+def laptop_parts(laptop):
+    width, depth, base, length, thickness = (laptop[k] for k in
+        ("width", "depth", "base_thickness", "screen_length", "screen_thickness"))
+    if min(width, depth, base, length, thickness) <= 0 or not 0 <= laptop["opening_degrees"] <= 180:
+        raise ValueError("Invalid laptop dimensions or opening angle.")
+    yaw = math.radians(laptop["yaw"])
+    opening = math.radians(laptop["opening_degrees"])
+    # Local +Y points towards the rear hinge. The upright screen rises along +Z.
+    offset = depth / 2 - length * math.cos(opening) / 2
+    common = {"shape": "box", "width": width, "yaw": laptop["yaw"]}
+    return [
+        dict(common, name=laptop["name"]+"_base", x=laptop["x"], y=laptop["y"],
+             z=base/2, depth=depth, height=base, tilt=0),
+        dict(common, name=laptop["name"]+"_screen", x=laptop["x"]-offset*math.sin(yaw),
+             y=laptop["y"]+offset*math.cos(yaw), z=base+length*math.sin(opening)/2,
+             depth=thickness, height=length, tilt=90-laptop["opening_degrees"]),
+    ]
+
 
 def desk_reference(values):
     if not isinstance(values, dict):
@@ -46,7 +87,7 @@ def detect(images, key, reference):
         scale += (" These chronological views show ONE stationary workspace from moving cameras."
                   " Match physical instances across frames using neighbors and appearance."
                   " Return each object or component once across the entire clip."
-                  " Fix the desk axes to the first view. Use high views for layout and side views for heights.")
+                  " Keep a single desk frame anchored to the clearest high view.")
     content = [{"type": "input_text", "text": PROMPT + " " + scale}]
     content.extend({"type": "input_image", "image_url": image} for image in images)
     body = {"model": os.environ.get("OPENAI_MODEL", "gpt-4.1"), "store": False,
@@ -60,7 +101,10 @@ def detect(images, key, reference):
     for item in result.get("output", []):
         for part in item.get("content", []):
             if part.get("type") == "output_text":
-                return json.loads(part["text"]) | reference
+                scene = json.loads(part["text"]) | reference
+                for laptop in scene.pop("laptops"):
+                    scene["objects"].extend(laptop_parts(laptop))
+                return scene
     raise ValueError("No object list returned. Try a clearer frame.")
 
 def api_key():

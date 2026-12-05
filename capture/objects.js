@@ -7,10 +7,10 @@ function resetDetection(ready) {
   el('detect').disabled = !ready;
   el('aiStatus').textContent = '';
 }
-function objectScene(objects, width, depth) {
+function objectScene(objects, width, depth, desktopShape = 'box') {
   if (!Array.isArray(objects) || ![width, depth].every(v => Number.isFinite(v) && v > 0))
     throw Error('Provide a list of objects and positive desk dimensions.');
-  const desktop = {name:'Desktop',shape:'box',width,depth,height:3,x:width/2,y:depth/2,z:-1.5,yaw:0,tilt:0};
+  const desktop = {name:'Desktop',shape:desktopShape,width,depth,height:3,x:width/2,y:depth/2,z:-1.5,yaw:0,tilt:0};
   const prims = [desktop,...objects].map((o,index) => {
     if (!o || typeof o.name !== 'string' || !['box','cylinder'].includes(o.shape) ||
         !['width','depth','height','x','y','z','yaw','tilt'].every(key => Number.isFinite(o[key])) ||
@@ -51,7 +51,7 @@ el('detect').onclick = async () => {
     const result = await response.json();
     if (version !== captureVersion) return;
     if (!response.ok) throw Error(result.error || 'Detection failed.');
-    generatedScene = objectScene(result.objects,result.desk_width_cm,result.desk_depth_cm);
+    generatedScene = objectScene(result.objects,result.desk_width_cm,result.desk_depth_cm,result.desktop_shape);
     el('review').hidden = false;
     status.textContent = 'Generated '+result.objects.length+' estimated parts. Exported desktop: '+result.desk_width_cm+' × '+result.desk_depth_cm+' cm.';
     if (images.length === 1) downloadScene();
