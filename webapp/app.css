@@ -184,3 +184,4 @@ label.check input { width: auto; margin: 0; }
 .alloy span { color: var(--muted); }
 .alloy .answer { white-space: pre-wrap; max-height: 280px; overflow: auto; line-height: 1.5; justify-self: stretch; }
 .alloy.muted { color: var(--muted); }
+.reasons { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: var(--ink); display: grid; gap: 4px; }

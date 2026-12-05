@@ -128,9 +128,10 @@
         <summary>Advanced settings</summary>
         <div class="row3">
           <label>Versions<input id="count" type="number" min="2" max="12" value="6"></label>
-          <label>Repeats<input id="seeds" type="number" min="1" max="5" value="1"></label>
-          <label>Extra shuffle (mm)<input id="jitter" type="number" min="0" max="50" step="1" value="0"></label>
+          <label hidden>Repeats<input id="seeds" type="number" min="1" max="5" value="1"></label>
+          <label hidden>Extra shuffle (mm)<input id="jitter" type="number" min="0" max="50" step="1" value="0"></label>
         </div>
+        <label class="check"><input type="checkbox" id="moveOthers" checked> Harder versions may move other objects (up to 5 cm) and add obstacles</label>
         <label>Ideas from<select id="designer"><option value="openai">AI (OpenAI)</option><option value="offline">Built-in rules</option></select></label>
         <label>Test name<input id="sceneName" type="text" maxlength="60"></label>
         <textarea id="task" hidden></textarea>

@@ -39,7 +39,7 @@ const list = items => items.length < 3 ? items.join(' and ') : items.slice(0, -1
 function allowed(step) {
   if (step <= 1) return true;
   if (step <= 4) return !!S.scene;
-  if (step === 5) return !!S.scene && targets().length > 0;
+  if (step === 5) return (!!S.scene && targets().length > 0) || !!S.prepared;
   return !!S.status || S.hasHistory;
 }
 function go(step) {
@@ -260,6 +260,22 @@ for (const [id, key] of [['x', 'x'], ['y', 'y'], ['angle', 'yaw']]) {
   };
 }
 $('deskHeight').onchange = () => { S.prepared = null; redraw(); taskChecks(); };
+function clutterAssemblies() {
+  return [...S.groups.entries()].filter(([root, parts]) => parts.length > 1 && S.roles.get(root) !== 'target')
+    .map(([root, parts]) => ({root, parts, index: S.scene.objects.findIndex(o => o.name === root) + 1}));
+}
+// The adaptive designer moves an attached assembly (laptop base + screen) as one unit only when each member is
+// its own protected clutter prim, so the assembly group itself carries no label in the test export.
+function exportForTest() {
+  let usd = exportUsd();
+  for (const {index} of clutterAssemblies())
+    usd = usd.replace(new RegExp(`(def Xform "Assembly_${index}" \\()\\s*customData = \\{[\\s\\S]*?\\n    \\}\\n    \\)`), '$1\n    )');
+  return usd;
+}
+function memberPath(index, part) {
+  const i = S.scene.objects.indexOf(part) + 1;
+  return `/Workspace/Assembly_${index}/Object_${i}_${part.name.replace(/[^A-Za-z0-9_]/g, '_')}`;
+}
 function exportUsd() {
   return objectScene(S.scene.objects, S.scene.desk_width_cm, S.scene.desk_depth_cm, S.scene.desktop_shape, S.scene.attachments, {
     deskHeightCm: deskH(), captureId: S.captureId, time: new Date().toISOString(),
@@ -445,8 +461,17 @@ function primPath(root) {
 }
 function sidecar() {
   const roles = {};
-  for (const root of S.groups.keys()) roles[primPath(root)] = S.roles.get(root) === 'target' ? 'target' : 'clutter';
+  const assemblies = new Map(clutterAssemblies().map(a => [a.root, a]));
+  for (const root of S.groups.keys()) {
+    if (assemblies.has(root)) for (const part of assemblies.get(root).parts) roles[memberPath(assemblies.get(root).index, part)] = 'clutter';
+    else roles[primPath(root)] = S.roles.get(root) === 'target' ? 'target' : 'clutter';
+  }
   const side = {desk_height: deskH() / 100, roles, robot: {type: S.robot}};
+  if ($('moveOthers').checked) {  // operating-domain grant: protected objects may start up to 5 cm away
+    const grants = {};
+    for (const root of S.groups.keys()) if (S.roles.get(root) !== 'target') grants[primPath(root)] = {x: [-.05, .05], y: [-.05, .05]};
+    side.adaptive = {movable_clutter: grants};
+  }
   const m = v => Math.round(v * 10) / 1000;
   if (S.robotPlaced) {
     if (mobile()) side.robot.start = [m(S.robotPose[0]), m(S.robotPose[1]), Math.round(S.robotPose[2] * 1000) / 1000];
@@ -476,6 +501,15 @@ function plainChange(env, base) {
   if (env.control) return 'Exactly as you set it up';
   const center = b => b && [(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2];
   const parts = env.changes.map(c => {
+    if (c.field === 'add_obstacle') return 'An extra obstacle is added';
+    const unit = (env.relocated || []).find(r => r.entity === c.entity) || (env.relocated || [])[0];
+    if (/^assembly-/.test(c.entity) || (unit && !/^target-/.test(c.entity) && c.field === 'xy')) {
+      const member = String(unit?.prim || unit?.path || unit?.name || '').split('/').pop().replace(/^Object_\d+_/, '');
+      const axis = (env.factor || '').endsWith('.y') ? ['back', 'forward'] : ['right', 'left'];
+      const p = Number(env.parameter);
+      const who = member ? pretty(member) : 'An object';
+      return Number.isFinite(p) && Math.abs(p) > .0005 ? `${who}${/^assembly-/.test(c.entity) ? ' (with its attached parts)' : ''} moved ${fmt(Math.abs(p) * 100, 1)} cm ${p > 0 ? axis[0] : axis[1]}` : `${who} moved`;
+    }
     const [kind, idx] = String(c.entity).split('-'), i = +idx;
     const who = kind === 'target' ? targetName(i) : kind === 'clutter' ? pretty(base?.clutter?.[i]?.name || 'an object')
       : kind === 'obstacles' ? pretty(base?.obstacles?.[i]?.name || 'an obstacle') : /goal|bin/.test(kind) ? 'The bin' : /mount|robot/.test(kind) ? 'The robot' : pretty(c.entity);
@@ -502,7 +536,7 @@ $('prepare').onclick = async () => {
   $('prepare').disabled = true; $('runBox').hidden = true; S.preview = null; redraw();
   box.innerHTML = '<p class="status">Checking your setup and making harder versions. This can take up to a minute…</p>';
   try {
-    const result = await post('/api/prepare', {name: $('sceneName').value || S.captureId, robot: S.robot, usda: exportUsd(),
+    const result = await post('/api/prepare', {name: $('sceneName').value || S.captureId, robot: S.robot, usda: exportForTest(),
       sidecar: sidecar(), task: $('task').value, count: $('count').valueAsNumber || 6, designer: $('designer').value});
     S.prepared = result; $('sceneName').value = result.name;
     await renderPrepared();
@@ -531,10 +565,26 @@ async function renderPrepared() {
       <h3>Harder versions, hardest first</h3>
       ${versions.map(env => row(env, env.plain, tricky(env.extremeness), env.id === r.suggested.adverse)).join('')}</div>${tech}`;
   box.querySelectorAll('input[name=pick]').forEach(i => i.onchange = () => { i.closest('.row').classList.toggle('on', i.checked); updateRunButton(); });
+  box.insertAdjacentHTML('beforeend', reasoningHtml(r));
   box.querySelectorAll('.row .view').forEach(b => b.onclick = e => { e.preventDefault(); showPreview(b.closest('.row').dataset.env); });
   $('prepare').className = 'quiet'; $('prepare').textContent = 'Make new versions';
   $('runBox').hidden = false;
   updateRunButton();
+}
+// What the designer was trying to learn: purpose, per-change rationale, and its running hypothesis ledger.
+function reasoningHtml(r) {
+  const why = r.reasoning || {}, exp = why.experiment || {}, ledger = why.hypothesis_ledger?.hypotheses || {};
+  const reasons = [...new Set((r.recipes || []).map(x => x.rationale).filter(Boolean))];
+  const purpose = {explore: 'Exploring: trying different kinds of change to find a weakness',
+    discriminate: 'Testing competing explanations: changing one thing while holding the other fixed',
+    confirm: 'Confirming a suspected weakness with more trials'}[exp.purpose] || (exp.purpose ? pretty(exp.purpose) : '');
+  const statuses = Object.entries(ledger).map(([factor, h]) => `<li><b>${esc(pretty(h.status || 'untested'))}</b> · ${esc(factor)}${h.rationale ? ` · ${esc(h.rationale)}` : ''}</li>`);
+  const findings = why.experimental_findings ? JSON.stringify(why.experimental_findings, null, 1) : '';
+  return `<details class="more" open><summary>How the AI chose these (round ${r.round || 1}, ${esc(r.designer?.source || '')}${r.designer?.model ? ', ' + esc(r.designer.model) : ''})</summary>
+    ${purpose ? `<p class="hint"><b>${esc(purpose)}.</b> ${esc(exp.rationale || '')}</p>` : ''}
+    ${reasons.length ? `<ul class="reasons">${reasons.slice(0, 8).map(t => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}
+    ${statuses.length ? `<p class="hint">What it believes so far:</p><ul class="reasons">${statuses.slice(0, 10).join('')}</ul>` : ''}
+    ${findings && findings !== '{}' && findings !== '[]' ? `<details class="tech"><summary>Findings from earlier results</summary><pre class="log">${esc(findings)}</pre></details>` : ''}</details>`;
 }
 function chosen() {
   const picked = [...document.querySelectorAll('input[name=pick]:checked')].map(i => i.value);
@@ -653,12 +703,15 @@ function phase(env) {
   if (/^summary\s/m.test(log)) return ['Saving the video', .92];
   if (/^eval\s/m.test(log)) return ['The robot is working in simulation', .6];
   if (/^pushed\s/m.test(log)) return ['Starting the simulation', .4];
+  if (/^Verified /m.test(log)) return ['Uploading the exact scene and checking it on Antioch', .3];
   if (/^built\s/m.test(log)) return ['Uploading your scene', .25];
   return ['Building your scene', .1];
 }
 function failure(env) {
   if (env.state === 'interrupted') return 'Stopped: the app was closed during this test.';
   const lines = env.log_tail.trim().split('\n').filter(Boolean), last = lines.at(-1) || '';
+  if (/fixed policy requires/.test(env.log_tail)) return 'This batch belongs to a different version of the code (or sim/ or pipeline/ have local changes). Make new versions, then test again.';
+  if (env.pilot?.status) return `Antioch's scene check rejected this layout (${env.pilot.status.replace(/_/g, ' ')}). The designer records it as an invalid environment.`;
   if (/antioch\.yaml/.test(last)) return 'Antioch isn\'t set up in this folder yet. Run the one-time setup, then test again.';
   if (/auth|login|token|401|403/i.test(last)) return 'Antioch needs you to sign in again (uv run antioch auth login).';
   const where = /^eval\s/m.test(env.log_tail) ? 'The simulation ran but its results couldn\'t be saved'
@@ -710,7 +763,16 @@ function renderResults() {
   box.innerHTML = `<div class="summary"><div><h2>${esc(title)}</h2><p>${esc(sub)}</p></div>
     <div class="actions"><button id="playBoth" type="button">▶ Play side by side</button>
       <a class="button" href="/api/bundle?name=${encodeURIComponent(st.name)}">Download everything</a>
-      <button id="again" type="button" class="quiet">New test</button></div></div><div class="cards"></div>`;
+      <button id="nextRound" type="button" class="primary">Design the next round from these results</button>
+      <button id="again" type="button" class="quiet">New test</button></div></div><p id="nextStatus" class="status"></p><div class="cards"></div>`;
+  $('nextRound').onclick = async () => {
+    $('nextRound').disabled = true; $('nextStatus').textContent = 'Sending these Antioch results to the designer. This can take a minute…';
+    try {
+      S.prepared = await post('/api/next', {name: st.name});
+      if (!S.prepared.designer_ok) throw Error('The designer could not make the next round. See Technical details on the Test step.');
+      S.preview = null; go(5); await renderPrepared(); $('runBox').hidden = false;
+    } catch (e) { $('nextStatus').textContent = e.message; $('nextStatus').classList.add('bad'); $('nextRound').disabled = false; }
+  };
   $('again').onclick = () => { location.href = '/'; };
   $('playBoth').onclick = () => {
     document.querySelectorAll('#results video').forEach(v => { v.currentTime = 0; v.play(); });

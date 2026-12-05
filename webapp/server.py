@@ -56,7 +56,8 @@ LOCK = threading.Lock()
 # ---------------------------------------------------------------- helpers
 CHILD_ENV = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 PIPELINE = [sys.executable, "-u", "-m", "pipeline"]  # tests swap this for a stand-in
-RUN_SCENE = [sys.executable, "-u", str(HERE / "run_scene.py")]  # evaluates a scenario's captured-geometry USD
+RUN_SCENE = [sys.executable, "-u", str(HERE / "run_scene.py")]
+PILOT = [sys.executable, "-u", "-m", "adaptive.examples.antioch_pilot"]  # Junpeng's exact-USD runner  # evaluates a scenario's captured-geometry USD
 
 
 def run_py(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
@@ -151,20 +152,36 @@ def prepare(body: dict) -> dict:
     if report.exists():
         out["ingest_report"] = rel(report)
 
-    count = max(2, min(12, int(body.get("count", 6))))
-    seed = int(body.get("seed", 1))
-    batch_dir = RUNS / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
-    args = ["-m", "adaptive", rel(scene_path), rel(batch_dir), "--team-spec", "pipeline/spec.py",
-            "--sidecar", rel(side_path), "--robot", robot, "--task", str(body.get("task") or DEFAULT_TASK),
-            "--count", str(count), "--seed", str(seed)]
-    if body.get("designer") == "offline" or not api_key():
+    setup = {"name": name, "scene": rel(scene_path), "sidecar": rel(side_path), "robot": robot,
+             "task": str(body.get("task") or DEFAULT_TASK), "count": max(2, min(12, int(body.get("count", 6)))),
+             "seed": int(body.get("seed", 1)), "designer": body.get("designer", "openai")}
+    out.update(design(setup))
+    return out
+
+
+def policy_version() -> str:
+    """The checkout's commit: the fixed controller the batch is bound to (antioch_pilot checks it again)."""
+    done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True, check=False)
+    return done.stdout.strip()
+
+
+def design(setup: dict, previous: Path | None = None, feedback: list[Path] | None = None) -> dict:
+    """Run the frozen adaptive designer (Junpeng's algorithm) and describe its batch for the page."""
+    batch_dir = RUNS / f"{setup['name']}-{time.strftime('%Y%m%d-%H%M%S')}"
+    args = ["-m", "adaptive", setup["scene"], rel(batch_dir), "--team-spec", "pipeline/spec.py",
+            "--sidecar", setup["sidecar"], "--robot", setup["robot"], "--task", setup["task"],
+            "--policy-version", policy_version(), "--count", str(setup["count"]), "--seed", str(setup["seed"])]
+    if previous is not None:
+        args += ["--previous", rel(previous), "--feedback", *[rel(f) for f in feedback or []]]
+    if setup.get("designer") == "offline" or not api_key():
         args.append("--offline")
-    design = run_py(args, timeout=600)
-    out["designer_log"] = (design.stdout + design.stderr).strip()[-4000:]
+    done = run_py(args, timeout=900)
+    out = {"designer_log": (done.stdout + done.stderr).strip()[-4000:]}
     batch_file = batch_dir / "batch.json"
-    if design.returncode != 0 or not batch_file.exists():
+    if done.returncode != 0 or not batch_file.exists():
         out["designer_ok"] = False
         return out
+    (batch_dir / "webapp-prepare.json").write_text(json.dumps(setup, indent=2), encoding="utf-8")
     batch = json.loads(batch_file.read_text(encoding="utf-8"))
     recipes = batch.get("recipes", [])
     envs = []
@@ -172,17 +189,40 @@ def prepare(body: dict) -> dict:
         spec = batch_dir / f"{row['environment_id']}.json"
         envs.append({"id": row["environment_id"], "factor": row.get("factor"), "parameter": row.get("parameter"),
                      "changes": row.get("changes", []), "spec": rel(spec) if spec.exists() else None,
-                     "extremeness": round(extremeness(row, recipes), 3),
-                     "control": not row.get("changes")})
+                     "relocated": row.get("relocated_clutter", []),
+                     "extremeness": round(extremeness(row, recipes), 3), "control": not row.get("changes")})
     built = check_builds([e["spec"] for e in envs if e["spec"]])  # fail here, not after an Antioch upload
     for env in envs:
         env["build_error"] = built.get(env["spec"]) if env["spec"] else "no spec file"
     ok = [e for e in envs if not e["build_error"]]
     control = next((e for e in ok if e["control"]), None)
     adverse = max((e for e in ok if not e["control"]), key=lambda e: e["extremeness"], default=None)
-    out.update(designer_ok=True, batch_dir=rel(batch_dir), designer=batch.get("designer", {}),
-               recipes=recipes, environments=envs, suggested={"initial": control and control["id"],
-                                                              "adverse": adverse and adverse["id"]})
+    out.update(designer_ok=True, name=setup["name"], batch_dir=rel(batch_dir), designer=batch.get("designer", {}),
+               recipes=recipes, environments=envs, round=1 + bool(previous),
+               reasoning={k: batch.get(k) for k in ("experiment", "experimental_findings", "hypothesis_ledger",
+                                                    "findings", "previous_condition_report", "feedback")},
+               suggested={"initial": control and control["id"], "adverse": adverse and adverse["id"]})
+    return out
+
+
+def next_round(name: str) -> dict:
+    """Feed the latest test's Antioch results back into the designer for the next batch (same scene and task)."""
+    job = _load(slug(name))
+    if not job:
+        raise ValueError("No runs recorded for this scene yet.")
+    batch_dir = REPO / job["batch_dir"]
+    setup_file = batch_dir / "webapp-prepare.json"
+    if not setup_file.exists():
+        raise ValueError("This test was made before feedback was supported. Make new versions and test them first.")
+    setup = json.loads(setup_file.read_text(encoding="utf-8"))
+    ids = {r["environment_id"] for r in json.loads((batch_dir / "batch.json").read_text(encoding="utf-8"))["environments"]}
+    feedback = [f for f in sorted((batch_dir / "results").glob("*.json")) if f.stem in ids]
+    if not feedback:
+        raise ValueError("No Antioch results from this batch yet. Run at least one test first.")
+    setup["seed"] = int(setup.get("seed", 1)) + 1
+    out = design(setup, batch_dir / "batch.json", feedback)
+    out.update(ingest_ok=True, ingest_log=f"Round based on {len(feedback)} Antioch result(s) from {job['batch_dir']}",
+               scene=setup["scene"])
     return out
 
 
@@ -231,13 +271,19 @@ def _worker(job: dict) -> None:
         st = job["envs"][label]
         st["state"], st["started"] = "running", time.time()
         _save(job)
+        batch_file = REPO / job["batch_dir"] / "batch.json"
+        bound = bool(json.loads(batch_file.read_text(encoding="utf-8")).get("policy_version"))
         usd = (REPO / st["spec"]).with_suffix(".usda")
         # Prefer the designer's USD: it keeps the captured shapes (a laptop stays a laptop). `pipeline all`
         # rebuilds the scene from the spec, where everything but the targets is a box.
-        args = ([*RUN_SCENE, rel(usd), st["spec"]] if usd.exists() else [*PIPELINE, "all", st["spec"]]) + ["--seeds", str(job["seeds"])]
-        if job["jitter"] and label != "initial":
+        if bound:  # the exact exported USD, its environment ID, asset version, task and controller binding
+            args = [*PILOT, job["batch_dir"] + "/batch.json", "--pipeline-root", ".", "--environment-id", st["env"],
+                    "--dispatch", "--results-dir", job["batch_dir"] + "/results"]
+        else:
+            args = ([*RUN_SCENE, rel(usd), st["spec"]] if usd.exists() else [*PIPELINE, "all", st["spec"]]) + ["--seeds", str(job["seeds"])]
+        if job["jitter"] and label != "initial" and not bound:
             args += ["--jitter", str(job["jitter"])]
-        if job["drop"]:
+        if job["drop"] and not bound:
             args += ["--drop-pattern", job["drop"]]
         log = REPO / st["log"]
         try:
@@ -356,6 +402,14 @@ def status(name: str) -> dict:
         invocation = re.search(r"invocation (\S+?)[ ;]", st["log_tail"])
         if st["state"] == "running" and invocation and (OUTPUTS / invocation.group(1) / "summary.json").exists():
             st["phase"] = "alloy"  # the run is back from Antioch; failed runs are being sent to Alloy
+        pilot = REPO / job["batch_dir"] / "results" / f"{st['env']}.json"
+        if pilot.exists():
+            try:
+                record = json.loads(pilot.read_text(encoding="utf-8"))
+                st["pilot"] = {"status": record.get("status"), "layout": [r.get("layout_check") for r in record.get("runs", [])],
+                               "scene_check": (record.get("scene_check") or {}).get("outcome")}
+            except (OSError, ValueError):
+                pass
         if st["summary"] and (REPO / st["summary"]).exists():
             summary = json.loads((REPO / st["summary"]).read_text(encoding="utf-8"))
             out_dir = (REPO / st["summary"]).parent
@@ -588,6 +642,8 @@ class Handler(SimpleHTTPRequestHandler):
                 result = prepare(body)
             elif self.path == "/api/run":
                 result = start_runs(body)
+            elif self.path == "/api/next":
+                result = next_round(body.get("name", ""))
             elif self.path == "/api/alloy":
                 result = ask_alloy(body.get("name", ""))
             else:

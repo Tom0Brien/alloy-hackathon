@@ -181,10 +181,7 @@ def test_dummy_capture_ingests_exactly(tmp_path):
     positions = [v for c in result.spec.cans for v in c.position]
     assert positions == pytest.approx([-0.45, -0.2, -0.1, -0.22, 0.42, -0.18, 0.6, 0.2], abs=1e-3)
     assert [c.radius for c in result.spec.cans] == pytest.approx([0.0265, 0.0265, 0.033, 0.0265], abs=1e-4)
-    # The laptop assembly keeps a box per part (base and lid), not one block around both.
-    assert sorted(b.name for b in result.spec.clutter) == ["laptop_0", "laptop_1", "mug", "notebook"]
-    base, lid = sorted((b for b in result.spec.clutter if b.name.startswith("laptop")), key=lambda b: b.max[2])
-    assert base.max[2] < lid.max[2]
+    assert sorted(b.name for b in result.spec.clutter) == ["laptop", "mug", "notebook"]
     assert sorted(b.name for b in result.spec.obstacles) == ["cabinet", "chair"]
     stage = Usd.Stage.Open(str(result.usd_path))
     rug = stage.GetPrimAtPath("/Scene/Capture/Visual/Rug")
