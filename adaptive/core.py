@@ -67,13 +67,17 @@ def realise(scene, factor=None, value=None):
 
 def measure(entities):
     features = {}
+    for key, entity in entities.items():
+        for prop, value in entity.get("properties", {}).items():
+            if number(value):
+                features[f"property/{key}/{prop}"] = value
+        for axis, value in enumerate(entity.get("size") or []):
+            if number(value):
+                features[f"size/{key}/{axis}"] = value
     positioned = [(key, e) for key, e in sorted(entities.items()) if e.get("xy") is not None]
     for i, (key, entity) in enumerate(positioned):
         for other, neighbour in positioned[:i]:
             features[f"distance/{other}/{key}"] = math.dist(entity["xy"], neighbour["xy"])
-        for prop, value in entity.get("properties", {}).items():
-            if number(value):
-                features[f"property/{key}/{prop}"] = value
         support = entities.get(entity.get("support"))
         if support and support.get("size") and support.get("xy") is not None and entity.get("size"):
             features[f"edge/{key}"] = min(
@@ -95,10 +99,15 @@ def generate_batch(scene, recipes, seed, count, validate):
     for index in range(count):
         # A trusted control every ten slots; targeted draws retain unconditional exploration.
         control = index % 10 == 0
+        weights = [r.get("weight", 1) for r in recipes]
+        recipe = None if control else rng.choices(recipes, weights=weights)[0]
+        band = recipe.get("focus") if recipe and rng.random() < 0.65 else None
         for attempt in range(120):
-            recipe = None if control else rng.choices(recipes, weights=[r.get("weight", 1) for r in recipes])[0]
+            if attempt >= 80 and not control:
+                # Fall back to valid exploration when the sampled band cannot be realised.
+                recipe = rng.choices(recipes, weights=weights)[0]
+                band = None
             factor = recipe["factor"] if recipe else None
-            band = recipe.get("focus") if recipe and rng.random() < 0.65 and attempt < 80 else None
             value = rng.uniform(*recipe["range"]) if recipe else None
             entities, changes = realise(scene, factor, value)
             features = measure(entities)
@@ -128,6 +137,8 @@ def discover(batch, feedback):
     policies = set()
     for result in feedback:
         key, success = result["environment_id"], result["success"]
+        if result.get("cohort", "adaptive_stress") != "adaptive_stress" or result.get("feasibility") == "infeasible":
+            continue
         if key not in by_id or result["status"] != "completed" or type(success) is not bool:
             continue
         policies.add((result.get("policy_version"), result.get("controller_mode")))

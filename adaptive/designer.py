@@ -10,11 +10,11 @@ from adaptive.core import adapt_recipes, check_recipe
 
 
 def factor_recipes(scene):
-    words = set(re.findall(r"\w+", scene.task.lower()))
+    words = set(re.findall(r"\w+", str(scene.task).lower()))
     recipes = []
     for key, cap in sorted(scene.capabilities.items()):
         entity = scene.entities[cap["entity"]]
-        role = entity.get("role", cap["entity"])
+        role = str(entity.get("role") or cap["entity"])
         weight = 1 + int(bool(words.intersection(re.findall(r"\w+", role.lower()))))
         recipes.append(dict(factor=key, range=list(cap["range"]), weight=weight,
                             rationale=f"Explore the supported {cap['op']} on {role} against the baseline."))
@@ -66,10 +66,17 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
                 raise ValueError("empty model proposal")
             # Keep empirically supported factors available even if the model omits one.
             for recipe in recipes:
-                if recipe["factor"] in findings:
+                finding = findings.get(recipe["factor"])
+                if finding and "all_failed" in finding:
+                    selected[recipe["factor"]] = recipe
+                elif finding:
                     selected.setdefault(recipe["factor"], recipe)
             recipes = list(selected.values())
             source, reason = "OpenAI", None
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             reason = f"model unavailable or invalid response ({type(exc).__name__})"
-    return adapt_recipes(scene, recipes, findings), dict(source=source, reason=reason)
+    recipes = adapt_recipes(scene, recipes, findings)
+    for recipe in recipes:
+        cap = scene.capabilities[recipe["factor"]]
+        recipe.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property"}})
+    return recipes, dict(source=source, reason=reason)
