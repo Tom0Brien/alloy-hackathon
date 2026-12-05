@@ -134,6 +134,11 @@ def detect(images, key, reference):
             "Keep correct objects, coordinate axes and reference dimensions fixed. "
             "Avoid guessing detail hidden in every view. Current candidate: " + json.dumps(draft)
         )
+        if history:
+            instruction += (" Earlier reviews of this same scene: " + json.dumps(history[-4:]) +
+                ". Check prior corrections against the source. Never reverse a correction solely "
+                "because the camera moved. If further changes depend on ambiguous viewpoint or "
+                "unmeasured distances, accept the plausible geometry and mention the uncertainty.")
         assessment = ask_vision(key, [*content, {"type":"input_text","text":instruction},
             {"type":"input_image","image_url":preview}], review_schema)
         history.append(assessment["finding"])
@@ -185,7 +190,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         origin = f"http://127.0.0.1:{PORT}"
-        if self.path != "/api/objects":
+        if self.path not in ("/api/objects", "/api/preview"):
             return self.reply(404, {"error": "Unknown endpoint."})
         if self.headers.get("Origin") != origin or self.headers.get("Host") != f"127.0.0.1:{PORT}":
             return self.reply(403, {"error": "Open the local capture server."})
@@ -196,6 +201,10 @@ class Handler(SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError("Expected an image request.")
+            if self.path == "/api/preview":
+                if not isinstance(body.get("objects"), list) or len(body["objects"]) > 200:
+                    raise ValueError("Invalid preview object list.")
+                return self.reply(200, {"preview": render_scene(body)})
             images = body.get("images", [body.get("image")])
             if not isinstance(images, list) or not 1 <= len(images) <= 6:
                 raise ValueError("Provide one to six JPEG frames.")

@@ -14,7 +14,14 @@
 </fieldset>
 <p><button id="detect" disabled>Generate scene</button></p>
 <p id="aiStatus" aria-live="polite"></p>
-<div id="review" hidden><img id="rendered" alt="Top, front and oblique collision geometry" style="width:100%;height:auto"><p id="assessment"></p><p id="connections"></p><button id="aiSave">Download scene</button></div>
+<div id="review" hidden><img id="rendered" alt="Top, front and oblique collision geometry" style="width:100%;height:auto"><p id="assessment"></p><p id="connections"></p><fieldset id="positions"><legend>Object positions</legend>
+<label>Object<select id="moveObject"></select></label>
+<label>X (cm)<input type="number" step="any" id="moveX"></label>
+<label>Y (cm)<input type="number" step="any" id="moveY"></label>
+<label>Z (cm)<input type="number" step="any" id="moveZ"></label>
+<button type="button" id="applyPosition">Apply position</button></fieldset>
+<p id="moveStatus" aria-live="polite"></p>
+<button id="aiSave">Download scene</button></div>
 <details><summary>Manual laptop capture</summary>
 <fieldset><legend>Measurements</legend>
 <label>Desk width (cm)<input id="width" type="number" min="1" step="any"></label>
