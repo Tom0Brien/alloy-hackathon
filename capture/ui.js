@@ -22,19 +22,21 @@ function selectFrame(source,w,h) {
 }
 el('file').onchange=()=>{
   const file=el('file').files[0]; if (!file) return;
+  clearVideoViews();
   video.pause();video.removeAttribute('src');video.load();URL.revokeObjectURL(mediaUrl);
   const url=mediaUrl=URL.createObjectURL(file);
   resetDetection(false);points=[];view.hidden=true;el('save').disabled=el('undo').disabled=true;
   const isVideo=file.type.startsWith('video/');
   el('clip').hidden=!isVideo;
   el('status').textContent=isVideo?'Choose a video frame.':'Loading photo…';
-  if(isVideo){video.src=url;return;}
+  if(isVideo){video.src=url;useVideoViews(url);return;}
   const image=new Image();
   image.onload=()=>{if(url===mediaUrl)selectFrame(image,image.naturalWidth,image.naturalHeight);};
   image.onerror=()=>{if(url===mediaUrl)el('status').textContent='Could not decode that image. Try a JPEG or PNG.';};
   image.src=url;
 };
-el('freeze').onclick=()=>{video.pause();if(video.readyState>=2)selectFrame(video,video.videoWidth,video.videoHeight);};
+el('freeze').onclick=()=>{video.pause();if(video.readyState>=2){clearVideoViews();selectFrame(video,video.videoWidth,video.videoHeight);el('aiStatus').textContent='One paused frame selected.';}};
+el('multi').onclick=()=>useVideoViews(mediaUrl);
 view.onclick=e=>{
   if(points.length>=7)return;
   const r=view.getBoundingClientRect();points.push([(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]);draw();

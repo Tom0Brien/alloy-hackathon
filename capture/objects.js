@@ -45,15 +45,17 @@ el('detect').onclick = async () => {
       if (input.value !== '') reference[key] = input.valueAsNumber;
     }
     status.textContent = 'Identifying objects and estimating geometry…';
+    const images = selectedViews.length ? selectedViews.map(v => v.image) : [frame.toDataURL('image/jpeg',0.85)];
     const response = await fetch('/api/objects', {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({reference,image:frame.toDataURL('image/jpeg',0.85)})});
+      body:JSON.stringify({reference,images})});
     const result = await response.json();
     if (version !== captureVersion) return;
     if (!response.ok) throw Error(result.error || 'Detection failed.');
     generatedScene = objectScene(result.objects,result.desk_width_cm,result.desk_depth_cm);
     el('review').hidden = false;
     status.textContent = 'Generated '+result.objects.length+' estimated parts. Exported desktop: '+result.desk_width_cm+' × '+result.desk_depth_cm+' cm.';
-    downloadScene();
+    if (images.length === 1) downloadScene();
+    else status.textContent += ' Review the parts before downloading: '+result.objects.map(o => o.name).join(', ');
   } catch(error) {
     if (version === captureVersion) status.textContent = error.message;
   } finally {

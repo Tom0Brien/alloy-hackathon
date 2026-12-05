@@ -38,12 +38,17 @@ def desk_reference(values):
     return values
 
 
-def detect(image, key, reference):
+def detect(images, key, reference):
     scale = "Estimate any unspecified desk dimensions. Scale all object positions and dimensions to this desktop."
     if reference:
         scale += " Use these measured values exactly: " + json.dumps(reference)
-    content = [{"type": "input_text", "text": PROMPT + " " + scale},
-               {"type": "input_image", "image_url": image}]
+    if len(images) > 1:
+        scale += (" These chronological views show ONE stationary workspace from moving cameras."
+                  " Match physical instances across frames using neighbors and appearance."
+                  " Return each object or component once across the entire clip."
+                  " Fix the desk axes to the first view. Use high views for layout and side views for heights.")
+    content = [{"type": "input_text", "text": PROMPT + " " + scale}]
+    content.extend({"type": "input_image", "image_url": image} for image in images)
     body = {"model": os.environ.get("OPENAI_MODEL", "gpt-4.1"), "store": False,
             "input": [{"role": "user", "content": content}],
             "text": {"format": {"type": "json_schema", "name": "workspace",
@@ -90,17 +95,22 @@ class Handler(SimpleHTTPRequestHandler):
             return self.reply(403, {"error": "Open the local capture server."})
         try:
             size = int(self.headers.get("Content-Length", 0))
-            if not 0 < size <= 6_000_000:
+            if not 0 < size <= 12_000_000:
                 return self.reply(413, {"error": "Frame is too large or empty."})
             body = json.loads(self.rfile.read(size))
-            image = body["image"]
-            if not re.fullmatch(r"data:image/jpeg;base64,[A-Za-z0-9+/]+=*", image):
-                raise ValueError("Expected a JPEG frame.")
+            if not isinstance(body, dict):
+                raise ValueError("Expected an image request.")
+            images = body.get("images", [body.get("image")])
+            if not isinstance(images, list) or not 1 <= len(images) <= 6:
+                raise ValueError("Provide one to six JPEG frames.")
+            for image in images:
+                if not isinstance(image, str) or not re.fullmatch(r"data:image/jpeg;base64,[A-Za-z0-9+/]+=*", image):
+                    raise ValueError("Expected JPEG frames.")
             reference = desk_reference(body.get("reference", {}))
             key = api_key()
             if not key:
                 return self.reply(503, {"error": "Set OPENAI_API_KEY in the project root .env file."})
-            result = detect(image, key, reference)
+            result = detect(images, key, reference)
         except HTTPError as error:
             return self.reply(502, {"error": f"OpenAI returned HTTP {error.code}. Check the API key, model access and quota."})
         except (TimeoutError, URLError):
