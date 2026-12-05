@@ -107,3 +107,55 @@ def test_passing_run_has_no_diagnosis(tmp_path):
     (mission,) = export_invocation(inv, tmp_path / "missions", video_hz=0)
     assert mission.diagnosis == [] and mission.metadata["likely_cause"] == "none" and mission.metadata["diagnosis_summary"].startswith("passed")
     assert "/camera/review" not in mission.messages
+
+
+def test_failed_run_resumes_without_reuploading(tmp_path, monkeypatch):
+    from pipeline import alloy_failures as hook
+
+    inv = _run(tmp_path)
+    summary = json.loads((inv / "summary.json").read_text())
+    failed = summary["runs"][0]["run_id"]
+    summary["runs"].append({"outcome": "passed", "run_id": "passed"})
+    (inv / failed / "trajectory.json").unlink()
+    uploads = []
+
+    def upload(mission):
+        uploads.append(mission)
+        return {"prefix": "uploads/test/"}
+
+    async def diagnose(state, receipt, output):
+        hook.save(output, {"file_id": state["file_id"], "answer": "test"})
+
+    monkeypatch.setattr(hook, "upload_mission", upload)
+    monkeypatch.setattr(hook, "ready_file", lambda key: (_ for _ in ()).throw(TimeoutError(key)))
+    assert not hook.process_failures(inv, summary)
+    monkeypatch.setattr(hook, "ready_file", lambda key: "test-file")
+    monkeypatch.setattr(hook, "diagnose", diagnose)
+    assert hook.process_failures(inv, summary)
+    assert hook.process_failures(inv, summary)
+    assert len(uploads) == 1
+    assert not (inv / "passed").exists()
+    assert json.loads((inv / failed / "alloy-agent.json").read_text())["answer"] == "test"
+
+
+def test_agent_resumes_existing_conversation(tmp_path, monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from pipeline import alloy_failures as hook
+
+    calls = []
+
+    @asynccontextmanager
+    async def client():
+        async def call(tool, arguments):
+            calls.append((tool, arguments))
+            return {"answers": [{"status": "answered", "answer": "Measured failure"}]}
+        yield call
+
+    monkeypatch.setattr(hook, "agent_client", client)
+    state = {"file_id": "file", "key": "key", "conversation_id": "chat"}
+    output = tmp_path / "answer.json"
+    asyncio.run(hook.diagnose(state, tmp_path / "state.json", output))
+    assert calls == [("ask_alloy_result", {"conversation_ids": ["chat"], "progress_cursors": None})]
+    assert json.loads(output.read_text())["answer"] == "Measured failure"

@@ -496,7 +496,8 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
     global _ORIGIN_NS
     results = run.get("results") or {}
     _ORIGIN_NS = _run_origin_ns(run_dir, results)
-    trajectory = json.loads((run_dir / "trajectory.json").read_text())
+    trajectory_path = run_dir / "trajectory.json"
+    trajectory = json.loads(trajectory_path.read_text()) if trajectory_path.exists() else {"task": {}, "samples": []}
     task, samples = trajectory["task"], trajectory["samples"]
     end_t = float(results.get("sim_seconds") or (samples[-1]["t"] if samples else 0.0))
     diagnosis = diagnose(results, task, samples)
@@ -535,7 +536,7 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
             writer.add_message(channels[topic], log_time=_ns(t), publish_time=_ns(t), sequence=sequence,
                                data=json.dumps(message, separators=(",", ":")).encode())
 
-        messages: list[tuple[float, str, dict]] = [(0.0, "/scene", _static_scene(task, 0.0))]
+        messages: list[tuple[float, str, dict]] = [(0.0, "/scene", _static_scene(task, 0.0))] if task else []
         for s in samples:
             t = s["t"]
             bx, by, yaw = s["base"]
@@ -556,6 +557,8 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
             messages.append((e.t, "/events", {"timestamp": _stamp(e.t), "level": _LOG_LEVEL[e.level],
                                               "message": e.message, "name": e.name, "file": "", "line": 0}))
         summary_line = _summary_line(diagnosis, results)
+        if not diagnosis and run.get("outcome", "").lower().endswith("failed"):
+            summary_line = f"Failed evaluation: {results.get('error') or 'see run checks'}"
         messages.append((end_t, "/result", _queryable_result(results)))
         messages.append((end_t, "/diagnosis", _drop_empty({"summary": summary_line, "cans": diagnosis})))
         messages.extend((t, "/diagnostics", m) for t, m in _diagnostics(results, samples, diagnosis, end_t))
@@ -668,6 +671,12 @@ def upload_mission(mission: Mission, prefix: str = "desk-eval") -> dict:
         try:
             result = storage.upload_folder(staged, path=f"{prefix}/{name}")
         except storage.AlloyStorageConflictError:
+            # A previous attempt may have written only the sidecar. Complete either missing file.
+            for filename in ("metadata.json", "run.mcap"):
+                try:
+                    storage.upload_file(staged / filename, path=f"{prefix}/{name}")
+                except storage.AlloyStorageConflictError:
+                    pass
             return {"path": f"{prefix}/{name}", "prefix": f"uploads/sdk-uploads/{prefix}/{name}/", "keys": [],
                     "bytes": 0, "already_uploaded": True}
     return {"path": result.path, "prefix": result.prefix, "keys": [f.key for f in result.files],

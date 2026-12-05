@@ -152,6 +152,9 @@ def evaluate(
     if reattached:
         summary["reattached"] = reattached
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+    from pipeline.alloy_failures import process_failures
+
+    process_failures(out_dir, summary)
     print_table(runs)
     print(f"summary {out_dir / 'summary.json'}")
     return summary
@@ -235,7 +238,15 @@ def main(argv: list[str] | None = None) -> int:
     alloy.add_argument("--out", default="alloy_missions", help="missions are written to <out>/<scene>-<run>/")
     alloy.add_argument("--video-hz", type=float, default=10.0, help="review camera frame rate in the MCAP (0: none)")
     alloy.add_argument("--upload", action="store_true", help="upload each mission to Alloy Storage (ALLOY_API_KEY in .env)")
+    retry = commands.add_parser("alloy-failures", help="resume failed-run uploads and agent diagnoses")
+    retry.add_argument("invocation", type=Path)
     args = parser.parse_args(argv)
+
+    if args.command == "alloy-failures":
+        from pipeline.alloy_failures import process_failures
+
+        summary = json.loads((args.invocation / "summary.json").read_text())
+        return 0 if process_failures(args.invocation, summary) else 1
 
     if args.command == "alloy":
         from pipeline.alloy_export import export_invocation, upload_mission

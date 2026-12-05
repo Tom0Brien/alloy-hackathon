@@ -106,6 +106,18 @@ Building the compact robot also turned up two Isaac details: a PhysX articulatio
 
 `sim/franka_probe.py` checks NVIDIA's stock Franka pick-and-place on Antioch; it passed on Isaac 6.0.1 (cube placed 1.7 cm from target). `sim/mobile_probe.py` measures the Ridgeback + Franka (joint names, footprint, arm mount 0.30 m ahead of the base centre at 0.28 m) and checks base driving and arm IK.
 
+### Automatic Alloy follow-up for failed evaluations
+
+The evaluation runner processes each failed run after saving Antioch's summary. It uploads an MCAP and metadata to Alloy Storage, waits for ingestion, and asks the Alloy agent to diagnose the run from its `/result` record. If the trajectory is missing the export contains the available results. Successful runs skip the hand-off.
+
+Set `ALLOY_API_KEY` in the project environment or `.env` for Storage. On the runner, install the Codex CLI with app-server MCP support and authorize Alloy once:
+
+```sh
+codex mcp login -c 'mcp_servers.alloy.url="https://aus.usealloy.ai/mcp"' alloy
+```
+
+Each run directory holds `alloy-upload.json` (Storage key, file ID, conversation ID, or last error) and, once answered, `alloy-agent.json` (Alloy's answer and provenance). Agent questions use Alloy credits. To resume after a network, ingestion or authorization failure, run `uv run python -m pipeline alloy-failures outputs/<invocation_id>`. This reuses recorded uploads and conversations and skips completed answers.
+
 ### Alloy missions (`pipeline alloy`)
 
 Each downloaded Antioch run becomes an Alloy mission: a folder holding `run.mcap`, `metadata.json` and `diagnosis.json`. `--upload` sends the first two to Alloy Storage using `alloy-sdk`, which reads `ALLOY_API_KEY` from `.env`:
