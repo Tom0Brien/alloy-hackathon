@@ -1,0 +1,24 @@
+schema_version: 6
+id: alloy-REPLACE-WITH-UNIQUE-ID
+name: Desk eval
+organization_id: org_HnzN6KJUhcYpReO2
+scenario_paths: [sim]
+services:
+  sim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    resources:
+      gpu: rtx-pro-6000
+    sync:
+      - source: sim
+        target: /workspace/project/sim
+suites:
+  smoke:
+    description: Stock physics check; no organization assets needed
+    select:
+      - tags: [smoke]
+  pipeline:
+    description: Generated desk scenes evaluated with the Franka clear-desk task
+    select:
+      - tags: [desk-eval]
