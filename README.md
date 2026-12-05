@@ -1,6 +1,6 @@
 # Stress-testing robot policies in a captured workspace
 
-Our Alloy Robotics hackathon project turns photos of a real workstation into repeatable tests of a robot policy. Our first task is for a Franka Panda arm to clear empty drink cans off a desk into a bin. We picked the Franka over the SO-101 because Isaac Sim 6.0.1 ships a working Franka IK and gripper controller. We want to know how often the robot succeeds, which layouts expose failures, and whether the test set actually exercises difficult cases.
+Our Alloy Robotics hackathon project turns photos of a real workstation into repeatable tests of a robot policy. Our task is clearing empty drink cans off a desk into a bin. Three robots share one pipeline: a Franka Panda arm on a pedestal beside the desk (bin on the desk), and two mobile manipulators that drive to each can, pick it from the nearest desk edge and carry it to a bin on the floor: a compact indoor robot (our own simple 0.56 m round base with a Franka on a column, the default) and a Clearpath Ridgeback + Franka. We picked the Franka over the SO-101 because Isaac Sim 6.0.1 ships a working Franka IK and gripper controller. We want to know how often the robot succeeds, which layouts expose failures, and whether the test set actually exercises difficult cases.
 
 **Status** — The scene → Antioch evaluation pipeline runs end to end on a hand-authored desk scene (see [Run the pipeline](#run-the-pipeline)). Photo capture, layout variations and policy training below are still to do. We have no measured success rate yet.
 
@@ -10,7 +10,9 @@ Our Alloy Robotics hackathon project turns photos of a real workstation into rep
 uv sync
 uv run python scripts/setup_project.py   # once per checkout: unique antioch.yaml
 uv run antioch auth login                 # once; then `uv run antioch setup`
-uv run python -m pipeline all specs/simple_desk.json --seeds 3 --jitter 0.02
+uv run python -m pipeline all specs/simple_desk.json --seeds 3 --jitter 0.02   # pedestal Franka
+uv run python -m pipeline all specs/mobile_desk.json --seeds 2 --jitter 0.02   # compact indoor mobile robot
+uv run python -m pipeline all specs/mobile_desk_ridgeback.json --seeds 2 --jitter 0.02   # Ridgeback + Franka
 ```
 
 | Stage | Code | What it does |
@@ -18,16 +20,29 @@ uv run python -m pipeline all specs/simple_desk.json --seeds 3 --jitter 0.02
 | Scene spec | `specs/*.json`, `pipeline/spec.py` | Desk, robot mount, bin and cans in metres; rejects layouts that are off the desk, overlapping or out of reach |
 | Scene USD | `pipeline/build_scene.py` | Writes `build/<name>.usda`: a low desk on legs, the robot pedestal beside it, a 12 cm recycling bin with flared walls and a rim, rigid cans with mass, and `task:role` tags |
 | Publish | `python -m pipeline push` | `desk-eval/<name>` in the Alloy asset library, versioned by content hash so republishing is a no-op |
-| Evaluate | `sim/clear_desk.py` | One Antioch run per seed: the Franka picks each can into the bin; per-can checks and failure reasons (`displaced`, `perched`, `fell_off`, `tipped`, `not_lifted`, `missed_bin`, `dropped`). A `displaced` can records when it left the bin and which can's handling knocked it out |
+| Evaluate | `sim/clear_desk.py`: `clear_desk` / `clear_desk_mobile`, chosen from the spec's `robot.type` | One Antioch run per seed: the Franka picks each can into the bin; per-can checks and failure reasons (`displaced`, `perched`, `fell_off`, `tipped`, `not_lifted`, `missed_bin`, `dropped`). A `displaced` can records when it left the bin and which can's handling knocked it out |
 | Report | `python -m pipeline eval` | Prints a per-run table and writes `outputs/<invocation>/summary.json` with the downloaded artifacts: `video.mp4` (encoded locally from the run's frames, at sim speed), final images, trajectory, and `telemetry.rrd` (camera, can heights, hand, gripper and phase log, also in the console's Telemetry pane) |
 
 **A failure the pipeline caught:** dropping every can at the bin's centre (`--drop-pattern center`) lets can 1 land on can 0 and perch above the rim; carrying can 2 in then shoves it over the back wall onto the floor. The run reports `can 1 displaced at t=19.3 s while handling can 2 (carry)`. Spreading drop points across the opening (`spread`, the default) clears all three. Compare both with `--drop-pattern center spread`.
 
 **Scene contract:** the scenario never assumes geometry. It finds prims tagged `task:role` = `support` (desk), `target` (cans), `goal` (bin, with `task:goal_min`/`task:goal_max` bounds) and `robot_base` (mount). A scanned desk only has to carry the same tags to be evaluated the same way.
 
-**Mocked for now:** the robot reads can poses directly from the simulator (no camera perception yet), and the desk scene is hand-authored rather than reconstructed from photos.
+### Mobile robots (`clear_desk_mobile`)
 
-`sim/franka_probe.py` checks NVIDIA's stock Franka pick-and-place on Antioch; it passed on Isaac 6.0.1 (cube placed 1.7 cm from target).
+Two robot types run the same controller:
+
+- `compact_franka` (default, `specs/mobile_desk.json`): a simple stand-in for a compact indoor mobile manipulator, built in `build_compact_franka`. It is a 0.56 m round base (Fetch/TIAGo-sized footprint, fits an 80 cm doorway) with a bumper, status ring, drive wheels, casters, lidar and depth camera, plus NVIDIA's `franka.usd` bolted to a 38 cm column. It is not a commercial model.
+- `ridgeback_franka` (`specs/mobile_desk_ridgeback.json`): Isaac's `Isaac/Robots/Clearpath/RidgebackFranka`, a larger 0.94 × 0.79 m base.
+
+The robot plans a route around the desk and bin (a visibility graph around both, grown by the base's footprint radius), parks square-on to the desk edge nearest each can, picks it top-down with damped-least-squares IK on the arm joints, stows it, drives to the bin and drops it. Extra failure reasons: `dropped_in_transit`, `unreachable`, `knocked_off`; extra checks: a route was found, and the base footprint stayed clear of the desk (bounding-box proxy).
+
+Two things the first mobile runs caught: the Ridgeback asset's finger drives (stiffness 1e7, 1200 N) crush a 15 g can in the solver and launch it, so the scenario uses the standalone Franka's finger drive (400, 7.2 N); and an approach point inside the desk's clearance zone left no route to the bin, which now makes the approach picker try another side.
+
+Building the compact robot also turned up two Isaac details: a PhysX articulation can only be fixed or free at its root, so the planar joints hang off a `world` link that is fixed to the world (as in the Ridgeback asset); and `franka.usd`'s `rootJoint` is a generic joint that leaves the arm loose once re-targeted, so it is switched off and a fixed joint bolts `panda_link0` to the column.
+
+**Mocked for now:** the robot reads can poses directly from the simulator (no camera perception yet), and the desk scene is hand-authored rather than reconstructed from photos. Both mobile bases move on virtual planar joints (x, y, yaw), not by wheel–floor contact; the compact base's wheels are visual only. The arm uses a scripted phase machine, not a learned policy.
+
+`sim/franka_probe.py` checks NVIDIA's stock Franka pick-and-place on Antioch; it passed on Isaac 6.0.1 (cube placed 1.7 cm from target). `sim/mobile_probe.py` measures the Ridgeback + Franka (joint names, footprint, arm mount 0.30 m ahead of the base centre at 0.28 m) and checks base driving and arm IK.
 
 ## AI tools used
 

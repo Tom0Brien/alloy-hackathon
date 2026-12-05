@@ -17,7 +17,6 @@ from pipeline.build_scene import write_scene
 from pipeline.spec import load_spec
 
 ASSET_PREFIX = "desk-eval"
-SCENARIO = "clear_desk"
 
 
 def build(spec_path: str) -> tuple[Path, str, str]:
@@ -38,7 +37,9 @@ def push(spec_path: str) -> tuple[str, str]:
     return name, version
 
 
-def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str, drop_patterns: list[str]) -> dict:
+def evaluate(
+    scenario: str, asset: str, version: str, seeds: int, jitter: float, timeout: str, drop_patterns: list[str]
+) -> dict:
     import antioch
 
     params = {"scene_asset": asset, "scene_version": version, "seed": list(range(1, seeds + 1))}
@@ -48,8 +49,8 @@ def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str, 
         params["drop_pattern"] = drop_patterns
     count = seeds * max(1, len(drop_patterns))
     with antioch.Client() as client:
-        submission = client.scenario.run(SCENARIO, set=params, timeout=timeout, stream=False)
-        print(f"eval    invocation {submission.invocation_id} ({count} run(s)); waiting…")
+        submission = client.scenario.run(scenario, set=params, timeout=timeout, stream=False)
+        print(f"eval    {scenario}: invocation {submission.invocation_id} ({count} run(s)); waiting…")
         outcome = submission.wait()
         out_dir = Path("outputs") / submission.invocation_id
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -149,7 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             asset, version = push(args.spec)
         else:
             _, asset, version = build(args.spec)
-        summary = evaluate(asset, version, args.seeds, args.jitter, args.timeout, args.drop_pattern)
+        scenario = load_spec(args.spec).scenario
+        summary = evaluate(scenario, asset, version, args.seeds, args.jitter, args.timeout, args.drop_pattern)
         return 0 if all(r["outcome"].endswith("passed") for r in summary["runs"]) else 1
     return 0
 

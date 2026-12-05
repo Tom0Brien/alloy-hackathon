@@ -19,6 +19,7 @@ ROLE_GOAL = "goal"
 ROLE_ROBOT_BASE = "robot_base"
 GOAL_MIN_KEY = "task:goal_min"
 GOAL_MAX_KEY = "task:goal_max"
+ROBOT_TYPE_KEY = "task:robot"
 
 FRANKA_EXTENSION = "isaacsim.robot.experimental.manipulators.examples"
 HAND_TO_FINGERTIP_M = 0.10  # panda_hand origin sits about this far above the fingertip pads
@@ -109,6 +110,8 @@ def tilt_deg(quat_wxyz) -> float:
 
 def discover(stage, root_path: str) -> dict:
     """Read the task contract from a loaded scene."""
+    import math
+
     from pxr import Usd, UsdGeom
 
     found = {ROLE_SUPPORT: [], ROLE_TARGET: [], ROLE_GOAL: [], ROLE_ROBOT_BASE: []}
@@ -123,7 +126,11 @@ def discover(stage, root_path: str) -> dict:
     to_world = xforms.GetLocalToWorldTransform(stage.GetPrimAtPath(root_path))
     goal_min = to_world.Transform(goal.GetCustomDataByKey(GOAL_MIN_KEY))
     goal_max = to_world.Transform(goal.GetCustomDataByKey(GOAL_MAX_KEY))
-    mount = xforms.GetLocalToWorldTransform(found[ROLE_ROBOT_BASE][0]).ExtractTranslation()
+    mount_prim = found[ROLE_ROBOT_BASE][0]
+    mount_xf = xforms.GetLocalToWorldTransform(mount_prim)
+    mount = mount_xf.ExtractTranslation()
+    mount_yaw = math.atan2(mount_xf[0][1], mount_xf[0][0])
+    support_box = bounds.ComputeWorldBound(found[ROLE_SUPPORT][0]).ComputeAlignedRange()
     targets = sorted(found[ROLE_TARGET], key=lambda p: p.GetCustomDataByKey("task:index") or 0)
     heights = [bounds.ComputeWorldBound(p).ComputeAlignedRange().GetSize()[2] for p in targets]
     return {
@@ -131,6 +138,10 @@ def discover(stage, root_path: str) -> dict:
         "goal_min": [float(v) for v in goal_min],
         "goal_max": [float(v) for v in goal_max],
         "mount": [float(v) for v in mount],
+        "mount_yaw": float(mount_yaw),
+        "robot_type": mount_prim.GetCustomDataByKey(ROBOT_TYPE_KEY) or "franka_pedestal",
+        "support_min_xy": [float(support_box.GetMin()[0]), float(support_box.GetMin()[1])],
+        "support_max_xy": [float(support_box.GetMax()[0]), float(support_box.GetMax()[1])],
         "targets": [str(p.GetPath()) for p in targets],
         "target_heights": [float(h) for h in heights],
     }
@@ -153,11 +164,11 @@ def drop_point(index: int, goal_min, goal_max, pattern: str) -> tuple[float, flo
     return float(cx + sx * DROP_SPREAD * hx), float(cy + sy * DROP_SPREAD * hy)
 
 
-def review_view(points, desk_top: float) -> tuple[list[float], list[float]]:
+def review_view(points, desk_top: float, scale: float = 1.0) -> tuple[list[float], list[float]]:
     """Eye and look-at point framing the robot, the cans and the bin, with headroom for the raised arm."""
     xy = [sum(float(p[0]) for p in points) / len(points), sum(float(p[1]) for p in points) / len(points)]
     target = [xy[0], xy[1], desk_top + 0.3]
-    return [t + o for t, o in zip(target, REVIEW_OFFSET, strict=True)], target
+    return [t + o * scale for t, o in zip(target, REVIEW_OFFSET, strict=True)], target
 
 
 def place_camera(stage, path: str, eye, target, up=(0.0, 0.0, 1.0), focal_length: float = 24.0):
@@ -174,7 +185,7 @@ def place_camera(stage, path: str, eye, target, up=(0.0, 0.0, 1.0), focal_length
     return camera
 
 
-def set_review_blueprint(run: antioch.ScenarioRun, can_count: int) -> None:
+def set_review_blueprint(run: antioch.ScenarioRun, can_count: int, mobile: bool = False) -> None:
     """Rerun layout: the review camera beside can heights, hand position and gripper opening."""
     import rerun.blueprint as rrb
 
@@ -190,6 +201,7 @@ def set_review_blueprint(run: antioch.ScenarioRun, can_count: int) -> None:
                     rrb.TimeSeriesView(origin="/desk/cans", name=f"Can heights above desk ({can_count})"),
                     rrb.TimeSeriesView(origin="/desk/hand", name="Hand position"),
                     rrb.TimeSeriesView(origin="/desk/gripper", name="Gripper opening"),
+                    *([rrb.TimeSeriesView(origin="/desk/base", name="Base x, y, yaw")] if mobile else []),
                 ),
                 column_shares=[3, 2],
             ),
@@ -516,4 +528,734 @@ def clear_desk(
     try:
         capture_images(run, output, eye, look_at)
     except Exception as exc:  # noqa: BLE001 - evidence capture must not change the verdict
+        run.add_result("capture_error", repr(exc))
+
+
+# ── Mobile manipulator: Ridgeback + Franka carries each can to a bin anywhere in the room ──────────
+
+RIDGEBACK_FRANKA_USD = "/Isaac/Robots/Clearpath/RidgebackFranka/ridgeback_franka.usd"
+BASE_DOFS = ("dummy_base_prismatic_x_joint", "dummy_base_prismatic_y_joint", "dummy_base_revolute_z_joint")
+ARM_DOFS = tuple(f"panda_joint{i}" for i in range(1, 8))
+FINGER_DOFS = ("panda_finger_joint1", "panda_finger_joint2")
+FRANKA_USD = "/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd"
+
+
+class BaseGeometry:
+    """Footprint and arm mount of a mobile base (metres, base frame: x forward)."""
+
+    def __init__(
+        self, arm_forward: float, arm_height: float, half_length: float, half_width: float, radius: float,
+        round_base: bool = False,
+    ):
+        self.arm_forward, self.arm_height = arm_forward, arm_height
+        self.half_length, self.half_width, self.radius = half_length, half_width, radius
+        self.round_base = round_base
+
+
+# Ridgeback numbers measured by sim/mobile_probe.py on Isaac 6.0.1. The compact base is our own
+# simple stand-in: a 0.56 m round base (Fetch/TIAGo-sized footprint, fits an 80 cm doorway).
+COMPACT_BASE_RADIUS_M = 0.28
+COMPACT_SHELL_TOP_M = 0.30  # top of the base shell
+COMPACT_BASE_HEIGHT_M = 0.38  # top of the arm column, where the Franka flange sits
+GEOMETRY = {
+    "ridgeback_franka": BaseGeometry(0.30, 0.28, 0.47, 0.40, 0.62),
+    "compact_franka": BaseGeometry(
+        0.10, COMPACT_BASE_HEIGHT_M, COMPACT_BASE_RADIUS_M, COMPACT_BASE_RADIUS_M, 0.30, round_base=True
+    ),
+}
+RIDGEBACK = GEOMETRY["ridgeback_franka"]
+ROUTE_MARGIN_M = 0.08  # extra clearance when routing around obstacles
+APPROACH_GAP_M = 0.05  # base front to desk edge / bin wall when parked
+BASE_SPEED_M_S = 0.4
+BASE_YAW_RATE = 0.8  # rad/s
+STOW_FORWARD_M = 0.30  # carry the can this far ahead of the arm mount while driving
+FINGERS_OPEN = (0.04, 0.04)
+FINGERS_CLOSED = (0.0, 0.0)
+# The Ridgeback asset drives its fingers at k=1e7 with a 1200 N limit, which crushes a 15 g can in the
+# solver and launches it. Use the standalone franka.usd finger drive instead (k=400, d=80, 7.2 N).
+FINGER_STIFFNESS, FINGER_DAMPING, FINGER_MAX_FORCE = 400.0, 80.0, 7.2
+ARM_SETTLE_FRACTION = 0.3  # last share of each arm move spent holding the final target
+
+MOBILE_PHASES = (("above", 90), ("descend", 60), ("close", 30), ("lift", 60), ("stow", 60))
+DROP_PHASES = (("over_bin", 90), ("release", 30), ("retreat", 40), ("stow", 50))
+
+
+def quat_mul(a, b):
+    import numpy as np
+
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return np.array(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ]
+    )
+
+
+def yaw_down_quat(yaw: float):
+    """Top-down gripper orientation turned with the base, so the wrist stays near its home angle."""
+    import math
+
+    return quat_mul((math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)), (0.0, 1.0, 0.0, 0.0))
+
+
+def dls_step(jacobian, pos, quat, goal_pos, goal_quat, damping: float = 0.05):
+    """Damped least-squares joint deltas for the given Jacobian columns (6 x n) toward a goal pose."""
+    import numpy as np
+
+    q_err = quat_mul(np.asarray(goal_quat), np.asarray(quat) * np.array([1, -1, -1, -1]))
+    error = np.concatenate([np.asarray(goal_pos) - np.asarray(pos), q_err[1:] * np.sign(q_err[0])])
+    jt = jacobian.T
+    return jt @ np.linalg.solve(jacobian @ jt + np.eye(6) * damping**2, error)
+
+
+def wrap_angle(a: float) -> float:
+    import math
+
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def inside_rect(p, rect, eps: float = 1e-6) -> bool:
+    xmin, ymin, xmax, ymax = rect
+    return xmin + eps < p[0] < xmax - eps and ymin + eps < p[1] < ymax - eps
+
+
+def segment_clear(a, b, rects, step: float = 0.02) -> bool:
+    import math
+
+    n = max(2, int(math.dist(a, b) / step) + 1)
+    for k in range(n + 1):
+        t = k / n
+        point = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+        if any(inside_rect(point, r) for r in rects):
+            return False
+    return True
+
+
+def plan_route(a, b, rects) -> tuple[list[tuple[float, float]], bool]:
+    """Shortest path from a to b around axis-aligned rectangles (visibility graph over their corners).
+
+    Returns the waypoints after ``a`` and whether a collision-free route was found.
+    """
+    import heapq
+    import math
+
+    nodes = [tuple(a), tuple(b)]
+    for xmin, ymin, xmax, ymax in rects:
+        for x, y in ((xmin - 0.02, ymin - 0.02), (xmax + 0.02, ymin - 0.02), (xmax + 0.02, ymax + 0.02), (xmin - 0.02, ymax + 0.02)):
+            if not any(inside_rect((x, y), r) for r in rects):
+                nodes.append((x, y))
+    best = {0: 0.0}
+    previous: dict[int, int] = {}
+    queue = [(0.0, 0)]
+    while queue:
+        cost, i = heapq.heappop(queue)
+        if i == 1:
+            break
+        if cost > best.get(i, math.inf):
+            continue
+        for j in range(len(nodes)):
+            if j != i and segment_clear(nodes[i], nodes[j], rects):
+                new = cost + math.dist(nodes[i], nodes[j])
+                if new < best.get(j, math.inf):
+                    best[j], previous[j] = new, i
+                    heapq.heappush(queue, (new, j))
+    if 1 not in previous:
+        return [tuple(b)], False
+    path, node = [], 1
+    while node != 0:
+        path.append(nodes[node])
+        node = previous[node]
+    return path[::-1], True
+
+
+def footprint_gap(base_xy, yaw: float, rect, geom: BaseGeometry = RIDGEBACK) -> float:
+    """Clearance between the base footprint's bounding box and a rectangle (a proxy, not measured contact)."""
+    import math
+
+    xmin, ymin, xmax, ymax = rect
+    if geom.round_base:  # exact for a round footprint: centre-to-rectangle distance minus the radius
+        dx = max(xmin - base_xy[0], 0.0, base_xy[0] - xmax)
+        dy = max(ymin - base_xy[1], 0.0, base_xy[1] - ymax)
+        return math.hypot(dx, dy) - geom.half_length
+    hx = abs(math.cos(yaw)) * geom.half_length + abs(math.sin(yaw)) * geom.half_width
+    hy = abs(math.sin(yaw)) * geom.half_length + abs(math.cos(yaw)) * geom.half_width
+    gx = max(xmin - (base_xy[0] + hx), (base_xy[0] - hx) - xmax)
+    gy = max(ymin - (base_xy[1] + hy), (base_xy[1] - hy) - ymax)
+    if gx > 0 and gy > 0:
+        return math.hypot(gx, gy)
+    return max(gx, gy)
+
+
+def desk_approach(can_xy, desk_rect, geom: BaseGeometry = RIDGEBACK):
+    """Park square-on to the desk edge nearest the can, arm facing it. Returns (pre, pose, yaw, edge)."""
+    import math
+
+    xmin, ymin, xmax, ymax = desk_rect
+    cx, cy = can_xy
+    edges = {
+        "x-": (cx - xmin, (xmin, cy), (-1.0, 0.0)),
+        "x+": (xmax - cx, (xmax, cy), (1.0, 0.0)),
+        "y-": (cy - ymin, (cx, ymin), (0.0, -1.0)),
+        "y+": (ymax - cy, (cx, ymax), (0.0, 1.0)),
+    }
+    name = min(edges, key=lambda k: edges[k][0])
+    _, (ex, ey), (nx, ny) = edges[name]
+    park = geom.half_length + APPROACH_GAP_M
+    clear = geom.radius + ROUTE_MARGIN_M + 0.03
+    yaw = math.atan2(-ny, -nx)
+    return (ex + nx * clear, ey + ny * clear), (ex + nx * park, ey + ny * park), yaw, name
+
+
+def bin_approach(bin_center, bin_half, from_xy, desk_rect, keep_out=(), geom: BaseGeometry = RIDGEBACK):
+    """Park facing the bin from the side nearest ``from_xy``, keeping the base clear of the desk.
+
+    ``keep_out`` are inflated obstacle rectangles the pre-approach point must lie outside, so a route exists.
+    """
+    import math
+
+    reach = max(bin_half) + APPROACH_GAP_M + geom.half_length
+    clear = math.sqrt(2) * (max(bin_half) + geom.radius + ROUTE_MARGIN_M) + 0.03
+    base = math.atan2(from_xy[1] - bin_center[1], from_xy[0] - bin_center[0])
+    for offset in (0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, math.pi):
+        a = base + offset
+        d = (math.cos(a), math.sin(a))
+        pose = (bin_center[0] + d[0] * reach, bin_center[1] + d[1] * reach)
+        pre = (bin_center[0] + d[0] * clear, bin_center[1] + d[1] * clear)
+        yaw = math.atan2(-d[1], -d[0])
+        if (
+            footprint_gap(pose, yaw, desk_rect, geom) > 0.1
+            and footprint_gap(pre, yaw, desk_rect, geom) > 0.1
+            and not any(inside_rect(pre, r) for r in keep_out)
+        ):
+            return pre, pose, yaw
+    return pre, pose, yaw
+
+
+def build_compact_franka(stage, path: str = "/World/robot") -> None:
+    """A simple fake mobile manipulator: a round base on virtual x, y, yaw joints with a Franka on top.
+
+    Joint names match the Ridgeback's, so the same controller drives either robot. It looks like a
+    compact indoor AMR (shell, bumper, drive wheels, casters, lidar, depth camera, arm column), but the
+    wheels are visual only: the base slides on the virtual joints, and only the shell collides.
+    """
+    from isaacsim.storage.native import get_assets_root_path
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    r, h = COMPACT_BASE_RADIUS_M, COMPACT_BASE_HEIGHT_M
+    root = UsdGeom.Xform.Define(stage, path)
+    UsdPhysics.ArticulationRootAPI.Apply(root.GetPrim())
+
+    def link(name: str, mass: float):
+        xf = UsdGeom.Xform.Define(stage, f"{path}/{name}")
+        UsdPhysics.RigidBodyAPI.Apply(xf.GetPrim())
+        mass_api = UsdPhysics.MassAPI.Apply(xf.GetPrim())
+        mass_api.CreateMassAttr(mass)
+        mass_api.CreateDiagonalInertiaAttr(Gf.Vec3f(0.01 * mass, 0.01 * mass, 0.01 * mass))
+        return xf
+
+    # PhysX articulations can only be fixed or free at the root, so (like the Ridgeback asset) a world
+    # link is fixed to the world and the virtual planar joints hang off it.
+    link("world", 1.0)
+    anchor = UsdPhysics.FixedJoint.Define(stage, f"{path}/world_fixed_joint")
+    anchor.CreateBody1Rel().SetTargets([f"{path}/world"])
+    link("dummy_base_x", 1.0)
+    link("dummy_base_y", 1.0)
+    link("base_link", 30.0)
+
+    def part(name: str, shape: str, size, center, color, axis: str = "Z", collide: bool = False):
+        """One visual piece of the base (only the main shell collides)."""
+        prim_path = f"{path}/base_link/{name}"
+        if shape == "cylinder":
+            geom = UsdGeom.Cylinder.Define(stage, prim_path)
+            geom.CreateRadiusAttr(size[0])
+            geom.CreateHeightAttr(size[1])
+            geom.CreateAxisAttr(axis)
+            UsdGeom.Xformable(geom).AddTranslateOp().Set(Gf.Vec3d(*center))
+        elif shape == "sphere":
+            geom = UsdGeom.Sphere.Define(stage, prim_path)
+            geom.CreateRadiusAttr(size[0])
+            UsdGeom.Xformable(geom).AddTranslateOp().Set(Gf.Vec3d(*center))
+        else:
+            geom = UsdGeom.Cube.Define(stage, prim_path)
+            geom.CreateSizeAttr(1.0)
+            xf = UsdGeom.Xformable(geom)
+            xf.AddTranslateOp().Set(Gf.Vec3d(*center))
+            xf.AddScaleOp().Set(Gf.Vec3f(*size))
+        geom.CreateDisplayColorAttr([Gf.Vec3f(*color)])
+        if collide:
+            UsdPhysics.CollisionAPI.Apply(geom.GetPrim())
+
+    deck = COMPACT_SHELL_TOP_M
+    charcoal, rubber, deck_grey = (0.13, 0.14, 0.16), (0.04, 0.04, 0.045), (0.78, 0.8, 0.82)
+    # Shell: raised 4 cm so the drive wheels and casters show underneath, the only collider.
+    part("shell", "cylinder", (r, deck - 0.04), (0, 0, 0.04 + (deck - 0.04) / 2), charcoal, collide=True)
+    part("bumper", "cylinder", (r + 0.01, 0.045), (0, 0, 0.075), rubber)
+    part("status_ring", "cylinder", (r + 0.003, 0.012), (0, 0, deck - 0.03), (0.1, 0.75, 0.7))
+    part("deck", "cylinder", (r - 0.012, 0.012), (0, 0, deck + 0.006), deck_grey)
+    for side, y in (("left", 0.2), ("right", -0.2)):
+        part(f"wheel_{side}", "cylinder", (0.07, 0.035), (0, y, 0.07), rubber, axis="Y")
+        part(f"hub_{side}", "cylinder", (0.035, 0.037), (0, y, 0.07), (0.55, 0.57, 0.6), axis="Y")
+    for name, x in (("caster_front", 0.19), ("caster_rear", -0.19)):
+        part(name, "sphere", (0.025,), (x, 0, 0.025), (0.3, 0.31, 0.33))
+    part("lidar", "cylinder", (0.035, 0.045), (-0.17, 0, deck + 0.012 + 0.0225), rubber)
+    part("lidar_window", "cylinder", (0.036, 0.012), (-0.17, 0, deck + 0.03), (0.2, 0.35, 0.45))
+    part("depth_camera", "cube", (0.025, 0.09, 0.025), (r - 0.03, 0, deck - 0.055), rubber)
+    # Arm column: a short riser that carries the Franka base flange.
+    column_h = COMPACT_BASE_HEIGHT_M - deck - 0.012
+    part("arm_column", "cylinder", (0.085, column_h), (GEOMETRY["compact_franka"].arm_forward, 0, deck + 0.012 + column_h / 2), deck_grey)
+
+    def drive(joint_prim, kind: str) -> None:
+        api = UsdPhysics.DriveAPI.Apply(joint_prim, kind)
+        api.CreateStiffnessAttr(1e6)
+        api.CreateDampingAttr(1e5)
+        api.CreateMaxForceAttr(1e6)
+
+    jx = UsdPhysics.PrismaticJoint.Define(stage, f"{path}/dummy_base_prismatic_x_joint")
+    jx.CreateAxisAttr("X")
+    jx.CreateBody0Rel().SetTargets([f"{path}/world"])
+    jx.CreateBody1Rel().SetTargets([f"{path}/dummy_base_x"])
+    drive(jx.GetPrim(), "linear")
+    jy = UsdPhysics.PrismaticJoint.Define(stage, f"{path}/dummy_base_prismatic_y_joint")
+    jy.CreateAxisAttr("Y")
+    jy.CreateBody0Rel().SetTargets([f"{path}/dummy_base_x"])
+    jy.CreateBody1Rel().SetTargets([f"{path}/dummy_base_y"])
+    drive(jy.GetPrim(), "linear")
+    jz = UsdPhysics.RevoluteJoint.Define(stage, f"{path}/dummy_base_revolute_z_joint")
+    jz.CreateAxisAttr("Z")
+    jz.CreateBody0Rel().SetTargets([f"{path}/dummy_base_y"])
+    jz.CreateBody1Rel().SetTargets([f"{path}/base_link"])
+    drive(jz.GetPrim(), "angular")
+
+    # Bolt NVIDIA's Franka on top: drop its own articulation root and re-point its world joint at the base.
+    arm_path = f"{path}/arm"
+    arm = stage.DefinePrim(arm_path, "Xform")
+    arm.GetReferences().AddReference(get_assets_root_path() + FRANKA_USD)
+    for variant_set, choice in (("Gripper", "AlternateFinger"), ("Mesh", "Performance")):
+        if arm.GetVariantSets().HasVariantSet(variant_set):
+            arm.GetVariantSets().GetVariantSet(variant_set).SetVariantSelection(choice)
+    arm_xf = UsdGeom.Xformable(arm)
+    existing = {op.GetOpName(): op for op in arm_xf.GetOrderedXformOps()}
+    translate = existing.get("xformOp:translate") or arm_xf.AddTranslateOp()
+    translate.Set(Gf.Vec3d(GEOMETRY["compact_franka"].arm_forward, 0, h))
+    arm.RemoveAPI(UsdPhysics.ArticulationRootAPI)
+    # franka.usd's rootJoint is a generic D6 joint that would leave the arm loose on the base once
+    # re-targeted, so switch it off and bolt panda_link0 to the column with a real fixed joint.
+    stage.GetPrimAtPath(f"{arm_path}/rootJoint").SetActive(False)
+    mount = UsdPhysics.FixedJoint.Define(stage, f"{path}/arm_mount_joint")
+    mount.CreateBody0Rel().SetTargets([f"{path}/base_link"])
+    mount.CreateBody1Rel().SetTargets([f"{arm_path}/panda_link0"])
+    mount.CreateLocalPos0Attr().Set(Gf.Vec3f(GEOMETRY["compact_franka"].arm_forward, 0, h))
+    mount.CreateLocalPos1Attr().Set(Gf.Vec3f(0, 0, 0))
+
+
+@antioch.scenario(
+    tags=["desk-eval", "mobile"],
+    config=antioch.SimulationConfig(physics_dt=1 / 60, render_dt=1 / 60),
+)
+def clear_desk_mobile(
+    run: antioch.ScenarioRun,
+    scene_asset: str = "desk-eval/mobile-desk",
+    scene_version: str = "",
+    seed: int = 1,
+    xy_jitter_m: float = antioch.param(0.0, ge=0.0, le=0.05, description="Uniform XY noise on each can"),
+    drop_pattern: Literal["spread", "center"] = "spread",
+) -> None:
+    """A Ridgeback + Franka drives to each can, picks it from the nearest desk edge and carries it to the bin."""
+    import json
+    import math
+    import time
+    from pathlib import Path
+
+    import numpy as np
+    import rerun as rr
+    from isaacsim.core.experimental.prims import Articulation, RigidPrim
+    from isaacsim.storage.native import get_assets_root_path
+    from pxr import Gf, UsdGeom, UsdLux
+
+    world = antioch.world()
+    stage = antioch.stage()
+    antioch.load_asset(scene_asset, prim_path="/World/Scene", version=scene_version or None)
+    world.scene.add_ground_plane()
+    UsdLux.DomeLight.Define(stage, "/World/Light").CreateIntensityAttr(1500)
+
+    task = discover(stage, "/World/Scene")
+    run.check("scene follows the task contract", bool(task["targets"]), detail=json.dumps(task))
+    run.check("scene is for a mobile robot", task["robot_type"] in GEOMETRY, detail=task["robot_type"])
+    if not task["targets"] or task["robot_type"] not in GEOMETRY:
+        return
+    geom = GEOMETRY[task["robot_type"]]
+    desk_top = task["support_top_z"]
+    desk_rect = (*task["support_min_xy"], *task["support_max_xy"])
+
+    rng = np.random.default_rng(seed)
+    for path in task["targets"]:
+        if xy_jitter_m > 0:
+            op = UsdGeom.Xformable(stage.GetPrimAtPath(path)).GetOrderedXformOps()[0]
+            x, y, z = op.Get()
+            dx, dy = rng.uniform(-xy_jitter_m, xy_jitter_m, size=2)
+            op.Set(Gf.Vec3d(x + dx, y + dy, z))
+
+    # The robot sits at the world origin; its pose lives entirely in the three virtual base joints.
+    if task["robot_type"] == "compact_franka":
+        build_compact_franka(stage, "/World/robot")
+        hand_path = "/World/robot/arm/panda_hand"
+    else:
+        stage.DefinePrim("/World/robot", "Xform").GetReferences().AddReference(
+            get_assets_root_path() + RIDGEBACK_FRANKA_USD
+        )
+        hand_path = "/World/robot/panda_hand"
+    robot = Articulation("/World/robot")
+    hand = RigidPrim(hand_path)
+    cans = RigidPrim(paths=task["targets"])
+    world.reset()
+
+    names = list(robot.dof_names)
+    run.add_result("dof_names", names)
+    missing = [n for n in (*BASE_DOFS, *ARM_DOFS, *FINGER_DOFS) if n not in names]
+    run.check("robot has base, arm and finger joints", not missing, detail=f"missing {missing}")
+    if missing:
+        run.add_result("link_names", list(robot.link_names))
+        return
+    base_idx = [names.index(n) for n in BASE_DOFS]
+    arm_idx = [names.index(n) for n in ARM_DOFS]
+    finger_idx = [names.index(n) for n in FINGER_DOFS]
+    links = list(robot.link_names)
+    hand_row = links.index("panda_hand") - (1 if robot.jacobian_matrix_shape[0] == len(links) - 1 else 0)
+    robot.set_dof_gains(stiffnesses=[1e6] * 3, dampings=[1e5] * 3, dof_indices=base_idx)
+    robot.set_dof_gains(stiffnesses=[FINGER_STIFFNESS] * 2, dampings=[FINGER_DAMPING] * 2, dof_indices=finger_idx)
+    robot.set_dof_max_efforts([FINGER_MAX_FORCE] * 2, dof_indices=finger_idx)
+    start = np.array([task["mount"][0], task["mount"][1], task["mount_yaw"]])
+    robot.set_dof_positions(start, dof_indices=base_idx)
+    robot.set_dof_positions([0.012, -0.568, 0.0, -2.811, 0.0, 3.037, 0.741], dof_indices=arm_idx)  # Franka home
+    robot.set_dof_position_targets([0.012, -0.568, 0.0, -2.811, 0.0, 3.037, 0.741], dof_indices=arm_idx)
+    base_target = start.copy()
+    fingers = FINGERS_OPEN
+
+    goal_min = np.asarray(task["goal_min"])
+    goal_max = np.asarray(task["goal_max"])
+    goal_center = (goal_min + goal_max) / 2
+    bin_half = ((goal_max[0] - goal_min[0]) / 2, (goal_max[1] - goal_min[1]) / 2)
+    bin_rect = (goal_min[0], goal_min[1], goal_max[0], goal_max[1])
+    inflate = geom.radius + ROUTE_MARGIN_M
+    obstacles = [
+        (desk_rect[0] - inflate, desk_rect[1] - inflate, desk_rect[2] + inflate, desk_rect[3] + inflate),
+        (bin_rect[0] - inflate, bin_rect[1] - inflate, bin_rect[2] + inflate, bin_rect[3] + inflate),
+    ]
+
+    def can_poses():
+        positions, orientations = cans.get_world_poses()
+        return positions.numpy(), orientations.numpy()
+
+    start_positions, _ = can_poses()
+
+    # Evidence: wide review camera, sim-speed video and a Rerun timeline (as in clear_desk).
+    # Frame everywhere the base can park: the desk grown by the base clearance, the start, and the bin.
+    grow = geom.radius + ROUTE_MARGIN_M
+    corners = [(desk_rect[0] - grow, desk_rect[1] - grow), (desk_rect[2] + grow, desk_rect[3] + grow)]
+    frame_points = [*corners, tuple(start[:2]), tuple(goal_center[:2])]
+    spread = max(math.dist(p, np.mean(frame_points, axis=0)) for p in frame_points)
+    eye, look_at = review_view(frame_points, 0.1, scale=max(1.0, (spread + 0.6) / 0.95))
+    place_camera(stage, "/World/ReviewCamera", eye, look_at, focal_length=REVIEW_FOCAL_MM)
+    output = Path("outputs/clear-desk-mobile")
+    output.mkdir(parents=True, exist_ok=True)
+    review_rgb = review_product = video = None
+    try:
+        import omni.replicator.core as rep
+
+        review_product = rep.create.render_product("/World/ReviewCamera", VIDEO_SIZE, force_new=True)
+        review_rgb = rep.AnnotatorRegistry.get_annotator("rgb", device="cpu")
+        review_rgb.attach([review_product])
+        set_review_blueprint(run, len(task["targets"]), mobile=True)
+    except Exception as exc:  # noqa: BLE001
+        run.add_result("telemetry_camera_error", repr(exc))
+        review_rgb = None
+    if review_rgb is not None:
+        try:
+            video = SimTimeVideo(output, VIDEO_SIZE, fps=60 / VIDEO_EVERY)
+        except Exception as exc:  # noqa: BLE001
+            run.add_result("video_error", repr(exc))
+
+    records = [{"can": i, "path": p, "start_m": start_positions[i].round(4).tolist()} for i, p in enumerate(task["targets"])]
+    trajectory = []
+    step = 0
+    error = None
+    last_phase = None
+    landed: dict[int, bool] = {}
+    displaced: dict[int, dict] = {}
+    min_desk_gap = math.inf
+    route_failures = []
+    wall_start = time.monotonic()
+
+    def over_bin(pos, height: float) -> bool:
+        return bool(np.all(pos[:2] >= goal_min[:2]) and np.all(pos[:2] <= goal_max[:2]) and pos[2] <= goal_max[2] + height)
+
+    def advance(phase: str, index: int, arm_targets=None) -> None:
+        nonlocal step, last_phase, video, min_desk_gap
+        robot.set_dof_position_targets(base_target, dof_indices=base_idx)
+        robot.set_dof_position_targets(np.asarray(fingers), dof_indices=finger_idx)
+        if arm_targets is not None:
+            robot.set_dof_position_targets(arm_targets, dof_indices=arm_idx)
+        world.step(render=True)
+        step += 1
+        q = robot.get_dof_positions().numpy()[0]
+        min_desk_gap = min(min_desk_gap, footprint_gap(q[base_idx][:2], float(q[base_idx][2]), desk_rect, geom))
+        if (phase, index) != last_phase:
+            logger.value("task/phase", rr.TextLog(f"can {index}: {phase}" if index >= 0 else phase))
+            last_phase = (phase, index)
+        frame = None
+        if review_rgb is not None and step % VIDEO_EVERY == 0:
+            data = np.asarray(review_rgb.get_data())
+            if data.ndim == 3 and data.shape[-1] >= 3 and data.size:
+                frame = np.ascontiguousarray(data[..., :3], dtype=np.uint8)
+                if video is not None:
+                    try:
+                        video.write(frame)
+                    except Exception as exc:  # noqa: BLE001
+                        run.add_result("video_error", repr(exc))
+                        video = None
+        if step % SAMPLE_EVERY == 0:
+            positions, _ = can_poses()
+            hand_pos = hand.get_world_poses()[0].numpy()[0]
+            for j, was_over in landed.items():
+                if was_over and j not in displaced and not over_bin(positions[j], task["target_heights"][j]):
+                    displaced[j] = {"t": round(step / 60, 2), "while_can": index, "phase": phase}
+                    logger.value("task/phase", rr.TextLog(f"can {j} left the bin (during can {index}: {phase})"))
+            for j, pos in enumerate(positions):
+                logger.scalar(f"cans/can_{j}", float(pos[2]))
+            for axis, value in zip("xyz", hand_pos, strict=True):
+                logger.scalar(f"hand/{axis}", float(value))
+            for axis, value in zip(("x", "y", "yaw"), q[base_idx], strict=True):
+                logger.scalar(f"base/{axis}", float(value))
+            logger.scalar("gripper/opening_m", float(q[finger_idx].sum()))
+            if frame is not None:
+                logger.image("camera/review", frame, max_width=640)
+            trajectory.append(
+                {
+                    "t": round(step / 60, 3),
+                    "can": index,
+                    "phase": phase,
+                    "base": q[base_idx].round(4).tolist(),
+                    "hand": hand_pos.round(4).tolist(),
+                    "cans": positions.round(4).tolist(),
+                }
+            )
+
+    def hold_arm() -> np.ndarray:
+        return robot.get_dof_position_targets().numpy()[0][arm_idx]
+
+    def drive(waypoints, yaw_goal: float, phase: str, index: int) -> None:
+        """Move the base through waypoints at constant speed, turning toward yaw_goal along the way."""
+        nonlocal base_target
+        arm_hold = hold_arm()
+        points = [tuple(base_target[:2]), *[tuple(w) for w in waypoints]]
+        total = sum(math.dist(points[k], points[k + 1]) for k in range(len(points) - 1))
+        yaw0 = float(base_target[2])
+        dyaw = wrap_angle(yaw_goal - yaw0)
+        done = 0.0
+        for k in range(len(points) - 1):
+            a, b = np.array(points[k]), np.array(points[k + 1])
+            length = float(np.linalg.norm(b - a))
+            yaw_share = abs(dyaw) * (length / total if total > 1e-6 else 1.0)
+            steps = max(1, math.ceil(max(length / BASE_SPEED_M_S, yaw_share / BASE_YAW_RATE) * 60))
+            for s in range(1, steps + 1):
+                run.raise_if_cancelled()
+                t = s / steps
+                frac = (done + length * t) / total if total > 1e-6 else t
+                base_target = np.array([*(a + (b - a) * t), yaw0 + dyaw * frac])
+                advance(phase, index, arm_hold)
+            done += length
+        for _ in range(20):  # settle
+            advance(phase, index, arm_hold)
+
+    def route_to(pre, pose, yaw_goal: float, phase: str, index: int) -> None:
+        here = tuple(base_target[:2])
+        path, ok = plan_route(here, pre, obstacles)
+        if not ok:
+            route_failures.append({"can": index, "phase": phase, "from": [round(v, 3) for v in here], "to": list(pre)})
+        drive([*path, pose], yaw_goal, phase, index)
+
+    def arm_to(position, steps: int, phase: str, index: int) -> float:
+        """Iterative DLS on the arm joints toward a top-down hand pose; returns the final position error.
+
+        The Cartesian goal moves from the current hand position to ``position`` along a smoothstep ramp,
+        then holds, so the very stiff arm drives never snap toward a distant target.
+        """
+        quat = yaw_down_quat(float(base_target[2]))
+        origin = hand.get_world_poses()[0].numpy()[0]
+        goal = np.asarray(position, dtype=float)
+        ramp = max(1, int(steps * (1 - ARM_SETTLE_FRACTION)))
+        for k in range(steps):
+            run.raise_if_cancelled()
+            t = min(1.0, (k + 1) / ramp)
+            waypoint = origin + (goal - origin) * (t * t * (3 - 2 * t))
+            q = robot.get_dof_positions().numpy()[0]
+            jac = robot.get_jacobian_matrices().numpy()[0, hand_row][:, arm_idx]
+            pos, cur = (a.numpy()[0] for a in hand.get_world_poses())
+            advance(phase, index, q[arm_idx] + dls_step(jac, pos, cur, waypoint, quat))
+        return float(np.linalg.norm(hand.get_world_poses()[0].numpy()[0] - np.asarray(position)))
+
+    def stow_point(height_z: float):
+        yaw = float(base_target[2])
+        reach = geom.arm_forward + STOW_FORWARD_M
+        return [base_target[0] + math.cos(yaw) * reach, base_target[1] + math.sin(yaw) * reach, height_z]
+
+    carry_z = desk_top + max(task["target_heights"]) + HAND_TO_FINGERTIP_M + CLEARANCE_M
+    try:
+        fingers = FINGERS_OPEN
+        arm_to(stow_point(carry_z), 90, "stow", -1)
+        for i, path in enumerate(task["targets"]):
+            height = task["target_heights"][i]
+            record = records[i]
+            positions, _ = can_poses()
+            pre, pose, yaw, edge = desk_approach(positions[i][:2], desk_rect, geom)
+            record["desk_edge"] = edge
+            route_to(pre, pose, yaw, "drive_to_desk", i)
+            max_z = float(start_positions[i][2])
+            for phase, budget in MOBILE_PHASES:
+                positions, orientations = can_poses()
+                can_pos = positions[i]
+                grip_hand_z = can_pos[2] + height / 2 - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
+                if phase == "close":
+                    record["tilt_at_grasp_deg"] = round(tilt_deg(orientations[i]), 1)
+                    fingers = FINGERS_CLOSED
+                    for _ in range(budget):
+                        advance(phase, i, hold_arm())
+                    continue
+                target = {
+                    "above": [can_pos[0], can_pos[1], grip_hand_z + CLEARANCE_M],
+                    "descend": [can_pos[0], can_pos[1], grip_hand_z],
+                    "lift": [can_pos[0], can_pos[1], carry_z],
+                    "stow": stow_point(carry_z),
+                }[phase]
+                err = arm_to(target, budget, phase, i)
+                if phase == "descend":
+                    record["ik_error_at_grasp_m"] = round(err, 4)
+                max_z = max(max_z, float(can_poses()[0][i][2]))
+            record["max_lift_m"] = round(max_z - float(start_positions[i][2]), 4)
+            drive([pre], yaw, "back_off", i)
+            bpre, bpose, byaw = bin_approach(
+                tuple(goal_center[:2]), bin_half, tuple(base_target[:2]), desk_rect, keep_out=obstacles[:1], geom=geom
+            )
+            route_to(bpre, bpose, byaw, "drive_to_bin", i)
+            positions, _ = can_poses()
+            hand_pos = hand.get_world_poses()[0].numpy()[0]
+            record["held_at_bin"] = bool(np.linalg.norm(positions[i] - hand_pos) < 0.2)
+            drop_xy = drop_point(i, goal_min, goal_max, drop_pattern)
+            release_hand_z = goal_max[2] + RELEASE_ABOVE_RIM_M + height - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
+            for phase, budget in DROP_PHASES:
+                if phase == "release":
+                    record["z_at_release_m"] = round(float(can_poses()[0][i][2]), 4)
+                    fingers = FINGERS_OPEN
+                    for _ in range(budget):
+                        advance(phase, i, hold_arm())
+                    continue
+                target = {
+                    "over_bin": [*drop_xy, release_hand_z],
+                    "retreat": [*drop_xy, release_hand_z + 0.12],
+                    "stow": stow_point(carry_z),
+                }[phase]
+                arm_to(target, budget, phase, i)
+            positions, _ = can_poses()
+            landed[i] = over_bin(positions[i], height)
+            record["landed_over_bin"] = landed[i]
+            drive([bpre], byaw, "back_off", i)
+        for _ in range(60):
+            advance("settle", -1, hold_arm())
+    except Exception as exc:  # noqa: BLE001 - a crash is a result worth recording, not a lost run
+        error = repr(exc)
+    wall_seconds = time.monotonic() - wall_start
+    if video is not None:
+        try:
+            frames = video.close()
+            run.add_artifact(video.path, description=f"Review camera, {frames} frames at sim speed")
+            run.add_result("video_frames", frames)
+        except Exception as exc:  # noqa: BLE001
+            run.add_result("video_error", repr(exc))
+    if review_rgb is not None:
+        try:
+            review_rgb.detach([review_product])
+            review_product.destroy()
+        except Exception:  # noqa: BLE001, S110 - cleanup only
+            pass
+
+    final_positions, final_orientations = can_poses()
+    cleared = 0
+    for i, record in enumerate(records):
+        pos = final_positions[i]
+        in_bin = bool(np.all(pos >= goal_min) and np.all(pos <= goal_max))
+        perched = bool(np.all(pos[:2] >= goal_min[:2]) and np.all(pos[:2] <= goal_max[:2]) and pos[2] > goal_max[2])
+        lifted = record.get("max_lift_m", 0.0) > 0.05
+        on_desk = bool(
+            desk_rect[0] <= pos[0] <= desk_rect[2] and desk_rect[1] <= pos[1] <= desk_rect[3] and pos[2] > desk_top - 0.02
+        )
+        if in_bin:
+            reason = "none"
+        elif i in displaced:
+            reason = "displaced"
+            record["displaced"] = displaced[i]
+        elif perched:
+            reason = "perched"
+        elif lifted and record.get("held_at_bin") is False:
+            reason = "dropped_in_transit"
+        elif lifted and record.get("held_at_bin"):
+            reason = "missed_bin"
+        elif record.get("tilt_at_grasp_deg", 0.0) > 45:
+            reason = "tipped"
+        elif record.get("ik_error_at_grasp_m", 0.0) > 0.03:
+            reason = "unreachable"
+        elif on_desk:
+            reason = "not_lifted"
+        else:
+            reason = "knocked_off"
+        record.update(
+            {
+                "final_m": pos.round(4).tolist(),
+                "final_tilt_deg": round(tilt_deg(final_orientations[i]), 1),
+                "in_bin": in_bin,
+                "lifted": lifted,
+                "failure_reason": reason,
+            }
+        )
+        cleared += in_bin
+        detail = reason
+        if i in displaced:
+            d = displaced[i]
+            detail = f"displaced at t={d['t']} s while handling can {d['while_can']} ({d['phase']})"
+        run.check(f"can_{i} in bin", in_bin, detail=detail)
+    run.check("controller ran without exceptions", error is None, detail=str(error))
+    run.check("routes found around desk and bin", not route_failures, detail=json.dumps(route_failures))
+    run.check(
+        "base footprint stayed clear of the desk (bounding-box proxy)",
+        min_desk_gap >= 0.0,
+        detail=f"min gap {min_desk_gap:.3f} m",
+    )
+    run.check("all cans cleared", cleared == len(records), detail=f"{cleared}/{len(records)}")
+
+    (output / "trajectory.json").write_text(json.dumps({"task": task, "samples": trajectory}))
+    run.add_artifact(output / "trajectory.json", description="Base, hand and can positions at 10 Hz, by phase")
+    run.add_results(
+        {
+            "robot": task["robot_type"],
+            "scene_asset": scene_asset,
+            "scene_version": scene_version,
+            "seed": seed,
+            "xy_jitter_m": xy_jitter_m,
+            "drop_pattern": drop_pattern,
+            "cans_total": len(records),
+            "cans_cleared": cleared,
+            "sim_seconds": round(step / 60, 2),
+            "wall_seconds": round(wall_seconds, 2),
+            "realtime_factor": round(step / 60 / wall_seconds, 3) if wall_seconds > 0 else None,
+            "min_base_desk_gap_m": round(float(min_desk_gap), 4),
+            "error": error,
+            "cans": records,
+        }
+    )
+    try:
+        capture_images(run, output, eye, look_at)
+    except Exception as exc:  # noqa: BLE001
         run.add_result("capture_error", repr(exc))

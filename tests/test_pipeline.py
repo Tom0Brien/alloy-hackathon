@@ -1,4 +1,5 @@
 import dataclasses
+import itertools
 import json
 from pathlib import Path
 
@@ -91,7 +92,10 @@ def test_version_is_content_hash(tmp_path):
 def test_scenario_contract_matches_pipeline():
     import sim.clear_desk as scenario
 
-    for name in ["ROLE_KEY", "ROLE_SUPPORT", "ROLE_TARGET", "ROLE_GOAL", "ROLE_ROBOT_BASE", "GOAL_MIN_KEY", "GOAL_MAX_KEY"]:
+    for name in [
+        "ROLE_KEY", "ROLE_SUPPORT", "ROLE_TARGET", "ROLE_GOAL", "ROLE_ROBOT_BASE", "GOAL_MIN_KEY", "GOAL_MAX_KEY",
+        "ROBOT_TYPE_KEY",
+    ]:
         assert getattr(scenario, name) == getattr(spec_module, name), name
 
 
@@ -105,3 +109,103 @@ def test_spread_drop_points_are_distinct_and_inside_the_opening():
         assert goal_min[0] + 0.0265 < x < goal_max[0] - 0.0265
         assert goal_min[1] + 0.0265 < y < goal_max[1] - 0.0265
     assert scenario.drop_point(3, goal_min, goal_max, "center") == pytest.approx((-0.42, 0.25))
+
+
+MOBILE_SPEC = "specs/mobile_desk.json"
+
+
+def test_mobile_spec_loads_and_selects_mobile_scenario(tmp_path):
+    spec = load_spec(MOBILE_SPEC)
+    assert spec.mobile and spec.scenario == "clear_desk_mobile"
+    path, _ = write_scene(spec, tmp_path)
+    stage = Usd.Stage.Open(str(path))
+    mount = stage.GetPrimAtPath("/Scene/RobotMount")
+    assert mount.GetCustomDataByKey("task:robot") == "compact_franka"
+    assert load_spec("specs/mobile_desk_ridgeback.json").scenario == "clear_desk_mobile"
+    assert not stage.GetPrimAtPath("/Scene/Pedestal")
+    goal = stage.GetPrimAtPath("/Scene/Bin")
+    assert goal.GetCustomDataByKey("task:goal_min")[2] == pytest.approx(0.0)  # floor bin
+    assert load_spec(SPEC).scenario == "clear_desk"
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        (lambda d: d["cans"].append({"position": [0.0, 0.0]}), "outside the arm's reach"),
+        (lambda d: d["bin"].update(center=[0.9, 0.0]), "clear of the desk"),
+        (lambda d: d["robot"].update(start=[-0.9, 0.0, 0.0]), "start clear of the desk"),
+    ],
+)
+def test_mobile_spec_rejects_unfair_layouts(tmp_path, mutate, message):
+    data = json.loads(Path(MOBILE_SPEC).read_text())
+    mutate(data)
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=message):
+        load_spec(path)
+
+
+def test_route_goes_around_the_desk():
+    import sim.clear_desk as scenario
+
+    desk = (-1.3, -1.1, 1.3, 1.1)  # desk inflated by the base radius
+    path, ok = scenario.plan_route((-2.0, 0.0), (2.0, 0.0), [desk])
+    assert ok and len(path) >= 2
+    points = [(-2.0, 0.0), *path]
+    for a, b in itertools.pairwise(points):
+        assert scenario.segment_clear(a, b, [desk])
+
+
+def test_desk_approach_parks_square_on_to_nearest_edge():
+    import math
+
+    import sim.clear_desk as scenario
+
+    desk = (-0.6, -0.4, 0.6, 0.4)
+    pre, pose, yaw, edge = scenario.desk_approach((-0.3, -0.25), desk)
+    assert edge == "y-"
+    assert yaw == pytest.approx(math.pi / 2)  # facing +y, into the desk
+    assert pose[0] == pytest.approx(-0.3) and pose[1] == pytest.approx(-0.4 - 0.52)
+    assert scenario.footprint_gap(pose, yaw, desk) == pytest.approx(0.05)
+    assert pre[1] < pose[1]
+
+
+def test_bin_approach_keeps_base_clear_of_desk():
+    import sim.clear_desk as scenario
+
+    desk = (-0.6, -0.4, 0.6, 0.4)
+    pre, pose, yaw = scenario.bin_approach((1.55, -1.05), (0.17, 0.17), (-0.3, -1.13), desk)
+    assert scenario.footprint_gap(pose, yaw, desk) > 0.1
+    assert scenario.footprint_gap(pre, yaw, desk) > 0.1
+
+
+def test_bin_approach_from_desk_side_stays_routable():
+    import sim.clear_desk as scenario
+
+    desk = (-0.6, -0.4, 0.6, 0.4)
+    inflated = (-1.3, -1.1, 1.3, 1.1)
+    pre, _, _ = scenario.bin_approach((1.55, -1.05), (0.17, 0.17), (1.33, -0.12), desk, keep_out=[inflated])
+    assert not scenario.inside_rect(pre, inflated)
+    _, ok = scenario.plan_route((1.33, -0.12), pre, [inflated])
+    assert ok
+
+
+def test_compact_base_parks_closer_than_ridgeback():
+    import sim.clear_desk as scenario
+
+    desk = (-0.6, -0.4, 0.6, 0.4)
+    _, compact_pose, _, _ = scenario.desk_approach((-0.3, -0.25), desk, scenario.GEOMETRY["compact_franka"])
+    _, ridgeback_pose, _, _ = scenario.desk_approach((-0.3, -0.25), desk, scenario.GEOMETRY["ridgeback_franka"])
+    assert compact_pose[1] == pytest.approx(-0.4 - 0.33)
+    assert compact_pose[1] > ridgeback_pose[1]
+
+
+def test_round_base_gap_ignores_yaw():
+    import math
+
+    import sim.clear_desk as scenario
+
+    compact = scenario.GEOMETRY["compact_franka"]
+    desk = (-0.6, -0.4, 0.6, 0.4)
+    for yaw in (0.0, math.pi / 4, 1.0):
+        assert scenario.footprint_gap((0.0, -0.73), yaw, desk, compact) == pytest.approx(0.05)

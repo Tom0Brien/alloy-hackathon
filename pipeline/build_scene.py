@@ -11,6 +11,7 @@ from pxr import Gf, Usd, UsdGeom, UsdPhysics
 from pipeline.spec import (
     GOAL_MAX_KEY,
     GOAL_MIN_KEY,
+    ROBOT_TYPE_KEY,
     ROLE_GOAL,
     ROLE_KEY,
     ROLE_ROBOT_BASE,
@@ -72,15 +73,22 @@ def build_stage(spec: SceneSpec) -> Usd.Stage:
         center = (lx * (sx / 2 - DESK_LEG_INSET), ly * (sy / 2 - DESK_LEG_INSET), leg_h / 2)
         _box(stage, f"/Scene/Desk/Leg_{i}", center, (DESK_LEG, DESK_LEG, leg_h), LEG_COLOR)
 
-    m = spec.mount
-    mount_top = m.top(spec.desk)
-    mx, my = m.position
-    _box(stage, "/Scene/Pedestal", (mx, my, mount_top / 2), (m.pedestal_size, m.pedestal_size, mount_top), PEDESTAL_COLOR)
     mount = UsdGeom.Xform.Define(stage, "/Scene/RobotMount")
-    mount.AddTranslateOp().Set(Gf.Vec3d(mx, my, mount_top))
+    if spec.mobile:
+        # Mobile robot: the mount marks its start pose on the floor.
+        sx, sy, yaw = spec.robot.start
+        mount.AddTranslateOp().Set(Gf.Vec3d(sx, sy, 0.0))
+        mount.AddRotateZOp().Set(math.degrees(yaw))
+    else:
+        m = spec.mount
+        mount_top = m.top(spec.desk)
+        mx, my = m.position
+        _box(stage, "/Scene/Pedestal", (mx, my, mount_top / 2), (m.pedestal_size, m.pedestal_size, mount_top), PEDESTAL_COLOR)
+        mount.AddTranslateOp().Set(Gf.Vec3d(mx, my, mount_top))
     mount.GetPrim().SetCustomDataByKey(ROLE_KEY, ROLE_ROBOT_BASE)
+    mount.GetPrim().SetCustomDataByKey(ROBOT_TYPE_KEY, spec.robot.type)
 
-    _add_bin(stage, spec, top)
+    _add_bin(stage, spec, top if spec.bin.surface == "desk" else 0.0)
 
     UsdGeom.Scope.Define(stage, "/Scene/Cans")
     for i, can in enumerate(spec.cans):
