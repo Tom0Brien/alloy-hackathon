@@ -1,6 +1,9 @@
 """Upload failed evaluations and keep Alloy's agent reply next to the run artifacts."""
 import asyncio
-import fcntl
+try:
+    import fcntl  # POSIX only; Windows runs one web app at a time, so no lock is needed there
+except ImportError:
+    fcntl = None
 import json
 import sys
 import time
@@ -118,7 +121,8 @@ def process_failures(invocation_dir: Path, summary: dict) -> bool:
         receipt = directory / "alloy-upload.json"
         output = directory / "alloy-agent.json"
         with (directory / ".alloy.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
             state = {}
             try:
                 if receipt.exists():

@@ -152,9 +152,15 @@ def evaluate(
     if reattached:
         summary["reattached"] = reattached
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
-    from pipeline.alloy_failures import process_failures
+    import os
 
-    process_failures(out_dir, summary)
+    if os.environ.get("PIPELINE_ALLOY", "1") != "0":  # the web app can switch the Alloy follow-up off
+        try:
+            from pipeline.alloy_failures import process_failures
+
+            process_failures(out_dir, summary)
+        except Exception as error:  # noqa: BLE001 - the evaluation result stands without Alloy
+            print(f"warning: Alloy follow-up skipped: {error}", file=sys.stderr)
     print_table(runs)
     print(f"summary {out_dir / 'summary.json'}")
     return summary
