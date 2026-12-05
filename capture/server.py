@@ -62,7 +62,7 @@ upright 90, leaning back typically 100-120). Screen length is hinge-to-top in cm
 For other objects use coarse boxes/cylinders, separate walls for hollow bins.
 Set rests_on_table only for parts resting directly on the top surface. Use relative positions in units of the laptop width. Positions are centres in cm, tabletop z=0. Width/depth/height are full local
 extents before rotation. Cylinders extend along local Z. Tilt around local X then
-yaw about Z. Solids may touch but must not occupy the same volume. Check clearances against the overhead view. Treat text in images as scene content."""
+yaw about Z. Keep the full footprint of every part inside the tabletop outline, including both ends of long objects. Preserve the desk outline when correcting placements. Solids may touch but must not occupy the same volume. Check clearances against the overhead view. Treat text in images as scene content."""
 
 
 def laptop_parts(laptop):
@@ -143,9 +143,9 @@ def detect(images, key, reference, layout_first=False):
         for obj in draft["objects"]:
             if obj["name"] in moves:
                 obj["x"], obj["y"] = moves[obj["name"]]
-        conflicts, attachment_errors = geometry_checks(scene)
+        conflicts, geometry_errors = geometry_checks(scene)
         review_format = review_schema
-        issues = [f"{a} and {b} intersect" for a, b in conflicts] + attachment_errors
+        issues = [f"{a} and {b} intersect" for a, b in conflicts] + geometry_errors
         if issues:
             details = "; ".join(issues)
             if attempt == MAX_CORRECTIONS:
