@@ -1,10 +1,8 @@
 let captureVersion = 0;
 let generatedScene = null;
-let editableScene = null;
 function resetDetection(ready) {
   captureVersion++;
   generatedScene = null;
-  editableScene = null;
   el('review').hidden = true;
   el('detect').disabled = !ready;
   el('aiStatus').textContent = '';
@@ -79,17 +77,32 @@ el('detect').onclick = async () => {
       if (input.value !== '') reference[key] = input.valueAsNumber;
     }
     status.textContent = 'Building geometry and comparing rendered views with the capture…';
-    const images = selectedViews.length ? selectedViews.map(v => v.image) : [frame.toDataURL('image/jpeg',0.85)];
+    const sampling = walkaround;
+    let images;
+    if (sampling) {
+      status.textContent = 'Finding the most overhead desk view…';
+      const views = await viewsWithLayout(sampling);
+      if (version !== captureVersion) return;
+      el('thumbnails').replaceChildren();
+      for (const [i,item] of views.entries()) {
+        const tile = document.createElement('figure'), img = document.createElement('img');
+        img.src=item.image; img.width=120;
+        const label = document.createElement('figcaption');
+        label.textContent = (i ? 'Walkaround' : sampling.overhead ? 'Overhead · XY' : 'Best available · XY')+' '+item.time.toFixed(1)+'s';
+        tile.style.margin='0'; tile.append(img,label); el('thumbnails').append(tile);
+      }
+      images = views.map(v=>v.image);
+    } else {
+      images = [frame.toDataURL('image/jpeg',0.85)];
+    }
+    status.textContent = 'Building and reviewing scene geometry…';
     const response = await fetch('/api/objects', {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({reference,images})});
+      body:JSON.stringify({reference,images,layout_first:Boolean(sampling)})});
     const result = await response.json();
     if (version !== captureVersion) return;
     if (!response.ok) throw Error(result.error || 'Detection failed.');
     generatedScene = objectScene(result.objects,result.desk_width_cm,result.desk_depth_cm,result.desktop_shape,result.attachments);
-    editableScene = result;
-    initPositions(result);
     el('rendered').src = result.preview;
-    el('rendered').hidden = false;
     el('connections').textContent = result.attachments.length
       ? 'Attachments: '+result.attachments.map(a => a.child+' → '+a.parent+' ('+a.kind+')').join(', ')
       : 'No visible attachments identified.';
@@ -113,64 +126,3 @@ function downloadScene() {
   setTimeout(()=>URL.revokeObjectURL(url),5000);
 }
 el('aiSave').onclick = downloadScene;
-
-function initPositions(scene) {
-  const children = new Set(scene.attachments.map(link => link.child));
-  const select = el('moveObject');
-  select.replaceChildren();
-  for (const part of scene.objects.filter(part => !children.has(part.name))) {
-    select.add(new Option(part.name,part.name));
-  }
-  el('positions').hidden = !select.options.length;
-  el('moveStatus').textContent = 'Positions are object centres relative to the near-left desk corner; Z is height above the tabletop.';
-  loadPosition();
-}
-
-function loadPosition() {
-  const part = editableScene?.objects.find(p => p.name === el('moveObject').value);
-  if (!part) return;
-  for (const axis of ['x','y','z']) el('move'+axis.toUpperCase()).value = part[axis];
-}
-el('moveObject').onchange = loadPosition;
-
-function translateAssembly(scene, root, delta) {
-  const names = new Set([root]);
-  for (const name of names) {
-    for (const link of scene.attachments) if (link.parent === name) names.add(link.child);
-  }
-  for (const part of scene.objects.filter(p => names.has(p.name))) {
-    for (const [i,axis] of ['x','y','z'].entries()) {
-      part[axis] += delta[i];
-      if (part.hinge) part.hinge[i] += delta[i];
-    }
-  }
-}
-el('applyPosition').onclick = async () => {
-  const scene = editableScene;
-  if (!scene) return;
-  const part = scene.objects.find(p => p.name === el('moveObject').value);
-  const axes = ['x','y','z'];
-  const delta = axes.map(axis => el('move'+axis.toUpperCase()).valueAsNumber - part[axis]);
-  if (!delta.every(Number.isFinite)) {
-    el('moveStatus').textContent = 'Enter a number for each coordinate.';
-    return;
-  }
-  translateAssembly(scene,part.name,delta);
-  generatedScene = objectScene(scene.objects,scene.desk_width_cm,scene.desk_depth_cm,scene.desktop_shape,scene.attachments);
-  const revision = generatedScene;
-  el('rendered').hidden = true;
-  el('moveStatus').textContent = 'Position updated in the download. Rendering your edit…';
-  try {
-    const response = await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-      desk_width_cm:scene.desk_width_cm,desk_depth_cm:scene.desk_depth_cm,desktop_shape:scene.desktop_shape,objects:scene.objects
-    })});
-    if (!response.ok) throw Error('Preview unavailable.');
-    const result = await response.json();
-    if (revision !== generatedScene) return;
-    el('rendered').src = result.preview;
-    el('rendered').hidden = false;
-    el('moveStatus').textContent = 'Preview and download include your edit.';
-  } catch {
-    if (revision === generatedScene) el('moveStatus').textContent = 'Position saved in the download. Preview unavailable.';
-  }
-};

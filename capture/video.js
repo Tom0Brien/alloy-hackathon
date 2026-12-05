@@ -10,6 +10,12 @@ async function extractViews(url, signal) {
   const pixels = thumb.getContext('2d', {willReadFrequently:true});
   const canvas = document.createElement('canvas');
   const chosen = [];
+  const candidates = [];
+  const sheet = document.createElement('canvas');
+  sheet.width = 1100; sheet.height = 880;
+  const grid = sheet.getContext('2d');
+  grid.fillStyle = '#202020';
+  grid.fillRect(0,0,sheet.width,sheet.height);
 
   function waitFor(event, start) {
     return new Promise((resolve, reject) => {
@@ -40,8 +46,8 @@ async function extractViews(url, signal) {
     canvas.height = Math.max(1,Math.round(decoder.videoHeight*scale));
     for (let windowIndex = 0; windowIndex < 5; windowIndex++) {
       let best = null;
-      for (let offset = 0; offset < 3; offset++) {
-        const time = decoder.duration * (windowIndex*3 + offset + 0.5) / 15;
+      for (let offset = 0; offset < 4; offset++) {
+        const time = decoder.duration * (0.01 + 0.98*(windowIndex*4 + offset)/19);
         await waitFor('seeked', () => { decoder.currentTime = time; });
         pixels.drawImage(decoder,0,0,thumb.width,thumb.height);
         const rgba = pixels.getImageData(0,0,thumb.width,thumb.height).data;
@@ -54,28 +60,38 @@ async function extractViews(url, signal) {
         }
         const distance = previous => gray.reduce((sum,v,i)=>sum+Math.abs(v-previous.gray[i]),0)/gray.length;
         const novelty = chosen.length ? Math.min(...chosen.map(distance)) : 32;
+        canvas.getContext('2d').drawImage(decoder,0,0,canvas.width,canvas.height);
+        const item = {time,image:canvas.toDataURL('image/jpeg',0.8)};
+        const index = candidates.length;
+        candidates.push(item);
+        const ratio = Math.min(220/canvas.width,196/canvas.height);
+        const w = canvas.width*ratio, h = canvas.height*ratio;
+        const x = (index%5)*220, y = Math.floor(index/5)*220;
+        grid.drawImage(canvas,x+(220-w)/2,y,w,h);
+        grid.fillStyle = 'white';
+        grid.font = 'bold 18px sans-serif';
+        grid.fillText(String(index+1),x+100,y+216);
         if (novelty < 3) continue;
         const score = edges/gray.length + Math.min(novelty,32)/2;
         if (!best || score > best.score) {
-          canvas.getContext('2d').drawImage(decoder,0,0,canvas.width,canvas.height);
-          best = {score, gray, time, image:canvas.toDataURL('image/jpeg',0.8)};
+          best = {...item,score,gray};
         }
       }
       if (best) chosen.push(best);
     }
-    return chosen;
+    return {chosen,candidates,sheet:sheet.toDataURL('image/jpeg',0.85)};
   } finally {
     decoder.removeAttribute('src');
     decoder.load();
   }
 }
 
-let selectedViews = [];
 let extraction = null;
+let walkaround = null;
 function clearVideoViews() {
   extraction?.abort();
   extraction = null;
-  selectedViews = [];
+  walkaround = null;
   el('thumbnails').replaceChildren();
 }
 
@@ -86,9 +102,10 @@ async function useVideoViews(url) {
   resetDetection(false);
   el('aiStatus').textContent = 'Selecting views from the clip…';
   try {
-    const views = await extractViews(url, controller.signal);
+    const sampling = await extractViews(url, controller.signal);
     if (controller.signal.aborted) return;
-    selectedViews = views;
+    walkaround = sampling;
+    const views = sampling.chosen;
     for (const [index, item] of views.entries()) {
       const img = document.createElement('img');
       img.src = item.image;
@@ -101,4 +118,18 @@ async function useVideoViews(url) {
   } catch(error) {
     if (!controller.signal.aborted) el('aiStatus').textContent = error.message;
   }
+}
+
+async function viewsWithLayout(sampling) {
+  if (!sampling.layout) {
+    const response = await fetch('/api/layout-view',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({image:sampling.sheet})});
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error || 'Could not select a layout view.');
+    sampling.layout = sampling.candidates[result.frame_number-1];
+    if (!sampling.layout) throw Error('Invalid layout view selection.');
+    sampling.overhead = result.overhead;
+  }
+  // The first image sets the XY frame; retain the other views for height and occlusions.
+  return [sampling.layout,...sampling.chosen.filter(item => item.time !== sampling.layout.time)];
 }

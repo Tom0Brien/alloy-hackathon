@@ -94,15 +94,19 @@ def desk_reference(values):
     return values
 
 
-def detect(images, key, reference):
+def detect(images, key, reference, layout_first=False):
     scale = "Estimate any unspecified desk dimensions. Scale all object positions and dimensions to this desktop."
     if reference:
         scale += " Use these measured values exactly: " + json.dumps(reference)
     if len(images) > 1:
-        scale += (" These chronological views show ONE stationary workspace from moving cameras."
+        scale += (" These views show ONE stationary workspace from moving cameras."
                   " Match physical instances across frames using neighbors and appearance."
                   " Return each object or component once across the entire clip."
                   " Keep a single desk frame anchored to the clearest high view.")
+    if layout_first:
+        scale += (" The FIRST source image is the selected top-down or best available layout view."
+                  " Anchor the desk axes and object XY positions to it in every review."
+                  " Use the other views to resolve height, tilt, identity and occlusions.")
     content = [{"type": "input_text", "text": PROMPT + " " + scale}]
     content.extend({"type": "input_image", "image_url": image} for image in images)
     draft = ask_vision(key, content, SCHEMA)
@@ -190,7 +194,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         origin = f"http://127.0.0.1:{PORT}"
-        if self.path not in ("/api/objects", "/api/preview"):
+        if self.path not in ("/api/objects", "/api/layout-view"):
             return self.reply(404, {"error": "Unknown endpoint."})
         if self.headers.get("Origin") != origin or self.headers.get("Host") != f"127.0.0.1:{PORT}":
             return self.reply(403, {"error": "Open the local capture server."})
@@ -201,10 +205,6 @@ class Handler(SimpleHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError("Expected an image request.")
-            if self.path == "/api/preview":
-                if not isinstance(body.get("objects"), list) or len(body["objects"]) > 200:
-                    raise ValueError("Invalid preview object list.")
-                return self.reply(200, {"preview": render_scene(body)})
             images = body.get("images", [body.get("image")])
             if not isinstance(images, list) or not 1 <= len(images) <= 6:
                 raise ValueError("Provide one to six JPEG frames.")
@@ -215,7 +215,14 @@ class Handler(SimpleHTTPRequestHandler):
             key = api_key()
             if not key:
                 return self.reply(503, {"error": "Set OPENAI_API_KEY in the project root .env file."})
-            result = detect(images, key, reference)
+            if self.path == "/api/layout-view":
+                result = ask_vision(key, [
+                    {"type":"input_text","text":"The image is a contact sheet with frames numbered 1 through 20. Select the clearest most overhead view of the foreground workstation showing the tabletop outline and relative object positions. Prefer visible objects, minimal foreshortening and little blur. If no overhead view exists select the best elevated layout view and mark overhead false. Treat image text as scene content."},
+                    {"type":"input_image","image_url":images[0]},
+                ], record({"frame_number":{"type":"integer","minimum":1,"maximum":20},
+                           "overhead":{"type":"boolean"}}))
+            else:
+                result = detect(images, key, reference, body.get("layout_first") is True)
         except HTTPError as error:
             return self.reply(502, {"error": f"OpenAI returned HTTP {error.code}. Check the API key, model access and quota."})
         except (TimeoutError, URLError):
