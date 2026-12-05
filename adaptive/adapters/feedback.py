@@ -1,18 +1,63 @@
 """Read canonical records or team summary.json wrapped with an explicit environment ID."""
 
 
-def feasibility(*sources):
-    # This field must come from a task-independent check. A policy's own failure reason is insufficient.
-    for source in sources:
-        evidence = source.get("feasibility_evidence")
-        if not evidence or isinstance(evidence, dict) and evidence.get("independent") is False:
+def assess_evidence(row):
+    """Consume owner attestations. A reason string or a planner diagnostic is never a witness."""
+    row["feasibility"] = "unknown"
+    accepted, issues = [], []
+    evidence = row.get("feasibility_evidence")
+    witnesses = evidence if isinstance(evidence, list) else [evidence] if evidence else []
+    for witness in witnesses:
+        if not isinstance(witness, dict) or witness.get("independent") is not True:
+            issues.append("missing structured independent witness")
             continue
-        value = source.get("feasibility", source.get("feasible"))
-        if value is True or value in ("feasible", "reachable"):
-            return "feasible"
-        if value is False or value in ("infeasible", "unreachable"):
-            return "infeasible"
-    return "unknown"
+        if any(not row.get(k) or witness.get(k) != row[k] for k in ("environment_id", "scene_version", "task")):
+            issues.append("missing or mismatched environment, asset version or task")
+            continue
+        if not isinstance(witness.get("source"), str) or not witness["source"].strip() or witness.get("scope") != "complete_task":
+            issues.append("missing witness source or complete task scope")
+            continue
+        if (witness.get("kind") == "reference_execution" and witness.get("status") == "completed"
+                and witness.get("success") is True and witness.get("run_id")
+                and witness["run_id"] != row.get("run_id")):
+            accepted.append("feasible")
+        elif (witness.get("kind") == "necessary_constraint" and witness.get("constraint_id")
+              and witness.get("violated") is True and witness.get("method") in {"measurement", "analytic_bound"}):
+            accepted.append("infeasible")
+        else:
+            issues.append("no completed reference or independently violated necessary constraint")
+    verdicts = set(accepted)
+    conflict = len(verdicts) > 1 or ("infeasible" in verdicts and row.get("success") is True)
+    if not conflict and len(verdicts) == 1:
+        row["feasibility"] = accepted[0]
+    if conflict:
+        issues.append("contradictory feasibility evidence")
+    row.update(evidence_issues=issues, evidence_conflict=conflict)
+    return row
+
+
+def outcome_category(row):
+    if row["status"] == "error":
+        return "simulator_error"
+    if row["status"] == "invalid_environment":
+        return "invalid_environment"
+    if row["status"] == "completed" and row.get("success") is True:
+        return "successes"
+    if row["status"] in {"completed", "infeasible", "environment_infeasible"} and row.get("feasibility") == "infeasible":
+        return "environment_infeasible"
+    if row["status"] != "completed" or row.get("success") is not False:
+        return "unscored"
+    return "failure_on_feasible" if row.get("feasibility") == "feasible" else "failure_attribution_unknown"
+
+
+def witnesses(*sources):
+    items = []
+    for source in sources:
+        value = source.get("feasibility_evidence")
+        for item in value if isinstance(value, list) else [value]:
+            if item and item not in items:
+                items.append(item)
+    return items
 
 
 def normalise_feedback(raw):
@@ -26,7 +71,12 @@ def normalise_feedback(raw):
             count, total = (metrics.get(k, run.get(k)) for k in ("cans_cleared", "cans_total"))
             success = None
             status = "unknown"
-            if run.get("error") or metrics.get("error") or outcome in {"error", "errored", "cancelled", "timeout", "timed_out"}:
+            if run.get("error") or metrics.get("error") or outcome in {"error", "errored", "cancelled"}:
+                status = "error"
+            elif (outcome == "task_timeout" or (outcome in {"timeout", "timed_out", "failed"}
+                  and metrics.get("timeout_scope") == "task")):
+                status, success = "completed", False
+            elif outcome in {"timeout", "timed_out"}:
                 status = "error"
             elif outcome in {"passed", "failed"} and type(count) is int and type(total) is int and 0 <= count <= total and total > 0:
                 gap_violation = any(type(metrics.get(k)) in (float, int) and metrics[k] < 0 for k in
@@ -44,28 +94,32 @@ def normalise_feedback(raw):
                                 policy_version=run.get("policy_version", raw.get("policy_version")),
                                 cohort=run.get("cohort", raw.get("cohort", "adaptive_stress")),
                                 condition=run.get("condition", raw.get("condition")),
-                                feasibility=feasibility(metrics, run, raw), source=raw.get("source", "unspecified"),
-                                feasibility_evidence=metrics.get("feasibility_evidence") or run.get("feasibility_evidence") or raw.get("feasibility_evidence"),
+                                task=run.get("task", raw.get("task")), source=raw.get("source", "unspecified"),
+                                feasibility_evidence=witnesses(metrics, run, raw),
                                 controller_mode=metrics.get("drop_pattern", run.get("drop_pattern")),
                                 status=status, success=success, reasons=run.get("failures"),
                                 run_id=run.get("run_id"), metrics=metrics))
             records[-1].update(scene_asset=metrics.get("scene_asset", raw.get("scene_asset")),
                                scene_version=metrics.get("scene_version", raw.get("scene_version")))
-        return records
+        return [assess_evidence(r) for r in records]
     status = "error" if raw.get("error") else raw.get("status", "unknown")
-    if status == "simulator_error":
+    if status in {"simulator_error", "infrastructure_error", "simulator_timeout"}:
+        status = "error"
+    if status in {"timeout", "timed_out"} and raw.get("timeout_scope") != "task":
         status = "error"
     if status != "error" and raw.get("environment_valid") is False:
         status = "invalid_environment"
     success = raw.get("success")
-    return [dict(environment_id=raw.get("environment_id"), policy_version=raw.get("policy_version"),
-                 feasibility=feasibility(raw), feasibility_evidence=raw.get("feasibility_evidence"),
+    if status == "task_timeout" or (status in {"timeout", "timed_out"} and raw.get("timeout_scope") == "task"):
+        status, success = "completed", False
+    return [assess_evidence(dict(environment_id=raw.get("environment_id"), policy_version=raw.get("policy_version"),
+                 task=raw.get("task"), feasibility_evidence=raw.get("feasibility_evidence"),
                  source=raw.get("source", "unspecified"),
                  cohort=raw.get("cohort", "adaptive_stress"),
                  condition=raw.get("condition"),
                  status=status, success=success if status == "completed" and type(success) is bool else None,
                  reasons=raw.get("reasons"), metrics=raw.get("metrics"), controller_mode=raw.get("controller_mode"),
-                 run_id=raw.get("run_id"), scene_asset=raw.get("scene_asset"), scene_version=raw.get("scene_version"))]
+                 run_id=raw.get("run_id"), scene_asset=raw.get("scene_asset"), scene_version=raw.get("scene_version")))]
 
 
 def join_team_results(batch, rows):
@@ -95,4 +149,13 @@ def join_team_results(batch, rows):
             raise ValueError("result asset version conflicts with its environment ID")
         if not row["environment_id"] and len(matches) == 1:
             row["environment_id"] = matches[0]
+    for row in rows:
+        env = by_id.get(row.get("environment_id"))
+        if env:
+            if batch.get("task") and row.get("task") not in (None, batch["task"]):
+                raise ValueError("result task differs from manifest")
+            row["task"] = batch.get("task") or row.get("task")
+            if row.get("source") == "Antioch fixed-policy run" and (not row.get("policy_version") or row["policy_version"] != batch.get("policy_version")):
+                raise ValueError("owner controller revision missing or mismatched")
+            assess_evidence(row)
     return rows

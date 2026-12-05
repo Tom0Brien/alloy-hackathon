@@ -2,6 +2,8 @@
 
 from collections import Counter
 
+from adaptive.adapters.feedback import outcome_category
+
 
 def summarise(batch, feedback):
     conditions = {r["environment_id"]: r["factor"] or "baseline" for r in batch["environments"]}
@@ -17,20 +19,9 @@ def summarise(batch, feedback):
             raise ValueError("adaptive environment labelled as held out")
         label = row.get("condition") or conditions.get(key, "unspecified")
         counts = groups.setdefault((cohort, label), Counter())
-        if row["status"] == "error":
-            counts["simulator_error"] += 1
-        elif row["status"] == "invalid_environment":
-            counts["invalid_environment"] += 1
-        elif row.get("feasibility") == "infeasible":
-            counts["environment_infeasible"] += 1
-        elif row["status"] != "completed" or type(row["success"]) is not bool:
-            counts["unscored"] += 1
-        elif row["success"]:
-            counts["successes"] += 1
-        elif row.get("feasibility") == "feasible":
-            counts["failure_on_feasible"] += 1
-        else:
-            counts["failure_attribution_unknown"] += 1
+        counts[outcome_category(row)] += 1
+        if row.get("evidence_conflict"):
+            counts["evidence_conflicts"] += 1
     result = {"adaptive_stress": {}, "representative_held_out": {}}
     for (cohort, label), counts in groups.items():
         eligible = counts["successes"] + counts["failure_on_feasible"] + counts["failure_attribution_unknown"]

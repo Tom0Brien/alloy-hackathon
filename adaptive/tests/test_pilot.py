@@ -38,10 +38,15 @@ class PilotTest(unittest.TestCase):
                 propose_variations(scene, require_openai=True)
 
     def test_all_six_outcomes(self):
-        common = dict(environment_id="trial", status="completed", success=False)
+        common = dict(environment_id="trial", scene_asset="asset", scene_version="v1", task="transfer", status="completed", success=False)
+        binding = dict(environment_id="trial", scene_version="v1", task="transfer", scope="complete_task",
+                       independent=True, source="fixture independent assessor")
+        reference = dict(binding, kind="reference_execution", status="completed", success=True, run_id="ref")
+        constraint = dict(binding, kind="necessary_constraint", constraint_id="fixture condition",
+                          method="measurement", violated=True)
         rows = normalise_feedback([
-            dict(common, success=True), dict(common, feasibility="feasible", feasibility_evidence="control run"),
-            dict(common, feasibility="infeasible", feasibility_evidence="workspace measurement"),
+            dict(common, success=True), dict(common, feasibility="feasible", feasibility_evidence=reference),
+            dict(common, feasibility="infeasible", feasibility_evidence=constraint),
             dict(common, feasibility="infeasible", reasons=["unreachable"]), dict(common, environment_valid=False),
             dict(common, status="simulator_error"),
         ])

@@ -49,9 +49,9 @@ class LoopTest(unittest.TestCase):
                                    cohort="representative_held_out", condition="ordinary", success=True)])
         report = summarise(b, rows)
         group = next(iter(report["adaptive_stress"].values()))
-        self.assertEqual([group[k] for k in ("failure_attribution_unknown","environment_infeasible",
+        self.assertEqual([group.get(k, 0) for k in ("failure_attribution_unknown","environment_infeasible",
                                              "simulator_error","failure_on_feasible","eligible_attempts")],
-                         [1, 1, 1, 1, 2])
+                         [3, 0, 1, 0, 3])
         self.assertEqual(report["representative_held_out"]["ordinary"]["success_rate"], 1)
         self.assertEqual(discover(b, rows), {})
         with self.assertRaises(ValueError):
