@@ -186,6 +186,14 @@ class CaptureInsertionTest(unittest.TestCase):
                 control = manifest["environments"][0]["environment_id"]
                 nominal = Usd.Stage.Open(str(out/(control+".usda")))
                 nominal_spec = read(out/(control+".json"))
+                selected = [sys.executable, "-B", "-m", "adaptive.examples.antioch_pilot", str(out/"batch.json"),
+                            "--pipeline-root", str(team), "--environment-id"]
+                row_id = manifest["environments"][1]["environment_id"]
+                checked = subprocess.run([*selected, row_id], check=True, capture_output=True, text=True)
+                self.assertIn("Verified 1 standalone USD", checked.stdout)
+                missing = subprocess.run([*selected, "unknown-id"], capture_output=True, text=True)
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("exactly one manifest row", missing.stderr)
                 sdk = MagicMock()
                 sdk.scenario.side_effect = lambda **kw: lambda fn: fn
                 with patch.dict(sys.modules,antioch=sdk):

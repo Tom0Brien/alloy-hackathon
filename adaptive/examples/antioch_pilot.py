@@ -94,6 +94,24 @@ def check_stage(usd, spec, changes=()):
             raise ValueError(f"{usd.name}: target physics or world pose mismatch at {prim.GetPath()}")
 
 
+def check_cached_binding(saved, key, revision, asset, version, task, inserted):
+    expected = (key, revision, asset, version)
+    binding = tuple(saved.get(k) for k in ("environment_id", "policy_version", "scene_asset", "scene_version"))
+    if binding != expected or saved.get("task") not in (None, task):
+        raise ValueError(f"existing summary binding mismatch for {key}")
+    if not saved.get("runs") and saved.get("status") not in {
+        "invalid_environment", "unmatched_layout", "scene_check_failed", "error"
+    }:
+        raise ValueError(f"existing summary for {key} has no run or scene-check outcome")
+    for run in saved.get("runs", []):
+        metrics = run.get("results") or {}
+        if any(k in metrics and metrics[k] != v for k, v in (("scene_asset", asset), ("scene_version", version))):
+            raise ValueError(f"cached run asset binding mismatch for {key}")
+        if (inserted and str(run.get("outcome", "")).lower().split(".")[-1] in {"passed", "failed"}
+                and not reported_insertions(metrics, inserted)):
+            raise ValueError(f"cached run lacks runtime insertion evidence for {key}; review the owner artifacts")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("batch", type=Path)
@@ -101,6 +119,7 @@ def main():
     parser.add_argument("--results-dir", type=Path, help="shared results folder for the nominal control and its live batch")
     parser.add_argument("--dispatch", action="store_true", help="owner-approved cloud execution")
     subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--environment-id", help="preflight or dispatch exactly one manifest environment")
     subset.add_argument("--pilot-three", action="store_true", help="run one control and both realised extrema of one recipe")
     subset.add_argument("--baseline-only", action="store_true", help="verify the nominal task before the two variations")
     args = parser.parse_args()
@@ -113,6 +132,10 @@ def main():
 
     batch = json.loads(args.batch.read_text(encoding="utf-8"))
     rows = batch["environments"]
+    if args.environment_id is not None:
+        rows = [r for r in rows if r["environment_id"] == args.environment_id]
+        if len(rows) != 1:
+            parser.error("--environment-id must match exactly one manifest row")
     if args.baseline_only:
         rows = [r for r in rows if r["factor"] is None][:1]
         if not rows:
@@ -158,12 +181,7 @@ def main():
         destination = results / f"{key}.json"
         if destination.exists():
             saved = json.loads(destination.read_text(encoding="utf-8"))
-            if (saved.get("environment_id"), saved.get("policy_version"), saved.get("scene_version")) != (key, revision, version):
-                raise ValueError(f"existing summary binding mismatch for {key}")
-            for run in saved.get("runs", []):
-                if (inserted and str(run.get("outcome", "")).lower().split(".")[-1] in {"passed", "failed"}
-                        and not reported_insertions(run.get("results") or {}, inserted)):
-                    raise ValueError(f"cached run lacks runtime insertion evidence for {key}; review the owner artifacts")
+            check_cached_binding(saved, key, revision, asset, version, batch.get("task"), inserted)
             continue
         with antioch.Client() as client:
             client.asset.push(usd, name=asset, version=version, description=f"Adaptive evaluation {key}")
@@ -189,7 +207,8 @@ def main():
                 status = "scene_check_failed"  # Preserve the gate diagnostics for independent attribution.
             summary = dict(status=status, success=None, scene_asset=asset, scene_version=version)
         summary["scene_check"] = evidence
-        summary.update(environment_id=key, policy_version=revision, source="Antioch fixed-policy run")
+        summary.update(environment_id=key, policy_version=revision, task=batch.get("task"),
+                       source="Antioch fixed-policy run")
         tmp = destination.with_suffix(".tmp")
         tmp.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
         tmp.replace(destination)
