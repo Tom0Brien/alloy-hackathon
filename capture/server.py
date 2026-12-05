@@ -184,6 +184,11 @@ def api_key():
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        # The local generator is frequently updated while a browser tab is open.
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def reply(self, status, payload):
         data = json.dumps(payload).encode()
         self.send_response(status)
