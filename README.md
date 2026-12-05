@@ -1,20 +1,63 @@
-# Testing robot motions on a scanned desk
+# Stress-testing robot policies in a captured workspace
 
-A robot arm can move a cube into a tray on an empty simulated desk and still hit an open laptop at the workstation where it will be deployed. Our Alloy Robotics hackathon project uses a phone capture of that workstation to test the motion before deployment.
+Our Alloy Robotics hackathon project turns photos of a real workstation into repeatable tests of a robot policy. Our first task is for an SO-101 arm to move a cube into a tray on a desk with an open laptop. We want to know how often the robot succeeds, which layouts expose failures, and whether the test set actually exercises difficult cases.
 
-## Planned demo
+**Status** — Implementation plan. The checkboxes below describe work to be completed. We have no measured success rate yet.
 
-1. Capture a desk with a phone. Include an open laptop, the cube, the tray, and a known length for scale.
-2. Identify the laptop in the capture. Estimate its position, dimensions, and screen angle, then represent its base and screen as solid surfaces in the simulator.
-3. Run the same SO-101 arm motion on an empty desk and on the reconstructed desk in Antioch. Record whether the cube reaches the tray, whether the arm touches the laptop, and where contact first occurs.
-4. Move the laptop, capture the new layout, and repeat. Compare the predicted clearance or contact against the measured layout.
+## Pipeline
 
-## What we want to learn
+```mermaid
+flowchart TD
+    A[Phone photos or frames from a video] --> B[Scaled desk scene with collision geometry]
+    B --> C[Generate reproducible layout variations]
+    C --> D[Training layouts and demonstrations]
+    C --> E[Held-out evaluation layouts]
+    D --> F[Train or fine-tune a policy]
+    F --> G[Freeze policy version]
+    H[Existing baseline policy] --> G
+    G --> I[Run Antioch simulation trials]
+    E --> I
+    I --> J[Score outcomes and replay failures]
+    J --> K[Report success, uncertainty and test coverage]
+```
 
-The first milestone is detecting a collision that the empty-desk simulation misses. Our proposed stack uses Polycam for capture and the [Antioch hackathon starter](https://github.com/antioch-robotics/alloy-hackathon) for the SO-101 arm and Isaac Sim examples.
+## Build checklist for four people
 
-A follow-up experiment will compare two copies of the same robot policy trained with equal budgets. One trains on an empty desk and the other sees varied placements of the captured laptop. Both are evaluated on the same held-out layouts. A trial succeeds when the cube reaches the tray and the arm clears the laptop.
+| Owner | Can start immediately with | Handoff |
+| --- | --- | --- |
+| 1 · Capture and reconstruction | A phone, desk, laptop, cube, tray and ruler | A scale-checked scene with separately movable objects |
+| 2 · Layout generation | Measured desk dimensions and a temporary scene | Versioned manifests for training, routine tests and stress tests |
+| 3 · Simulation and policy | The Antioch starter arm and one hand-authored layout | One machine-readable result per trial plus replay evidence |
+| 4 · Evaluation and demo | The success definition and sample trial records | A coverage report, success estimates and a replayable failure |
 
-## Status
+### 1. Capture and reconstruct the desk
 
-Project design. The capture pipeline, simulation comparison, and training results are pending.
+- [ ] Collect overlapping photos or extract sharp frames from a phone video. Record a reference length, the robot base location and an independent measurement of the laptop screen edge.
+- [ ] Use Polycam or another capture tool to build the scene. Align it with the robot base in metres. Separate the desk, laptop base, screen, cube and tray so moving the laptop also moves its visible geometry and collision surfaces.
+- [ ] **Acceptance check** — Compare the simulated screen edge with the measured one and record the error. Drop a cube onto the desk and verify that it settles on the tabletop.
+
+### 2. Generate variations and reserve the test sets
+
+- [ ] Vary laptop position and lid angle, cube start position and tray location within explicit bounds. Give each layout an ID, random seed, scene version, object poses and intended difficulty category.
+- [ ] Generate ordinary layouts, tight-clearance layouts, blocked approaches and deliberately unreachable goals. Reject accidental geometry overlaps. Establish feasibility independently of the policy: use a known successful path for reachable controls and a target beyond the arm's maximum reach for an unambiguous unreachable control. Mark uncertain cases for review.
+- [ ] Reserve held-out layouts before tuning. Keep near-duplicates together in a single split and save the generation rules. Keep the ordinary test sample and deliberately difficult stress suite separately identifiable.
+- [ ] **Acceptance check** — Replaying an ID reconstructs the same layout. The manifest includes a reachable control, a borderline case and an unreachable control.
+
+### 3. Run policies in Antioch
+
+- [ ] Load the base scene and SO-101 in the [Antioch hackathon starter](https://github.com/antioch-robotics/alloy-hackathon). Publish the reusable assets once. Have scenario code read a manifest entry, apply its transforms, set the cube and tray, and load the selected policy.
+- [ ] Run one reachable baseline trial end to end. Then dispatch the held-out layouts and record the scene ID, policy version, seed, Antioch run ID, final cube position, laptop contact, timeout or stop reason, and replay or trajectory. Track simulator errors separately and retain the original trial ID on retry.
+- [ ] For the training experiment, collect successful demonstrations or other learning signals on the training layouts. Layout files alone supply no target actions. Compare a policy trained on the original desk with one trained across variations, using the same starting model and training budget. Freeze both before evaluation.
+- [ ] **Acceptance check** — The same held-out layout can be run against either policy and its result traced back to the exact inputs.
+
+### 4. Test the success-rate claim and expose rare failures
+
+- [ ] Define success before running trials. On reachable layouts, require the cube to reach the tray within the time limit with zero laptop contact. On known unreachable layouts, score whether the robot reports inability or stops without contact within the limit. Record a timeout separately from a deliberate stop.
+- [ ] Audit difficulty. Show counts by feasibility and difficulty, the range of screen angles and clearances tested, and outcomes for each group. Replay the closest successful pass and a failure. Keep a held-out test frozen if failures are used to develop the next policy.
+- [ ] Report successes over eligible trials and a 95% interval for the ordinary test sample. Use independent sampled layouts as the unit of evidence. Repeats on the same desk layout share the same geometry. Report stress-suite outcomes separately because we deliberately oversample difficult cases.
+- [ ] If assessing a target rate, record the target and intended layout distribution up front. Claim the target is supported in simulation only when the lower confidence bound clears it. Otherwise report the measured rate and uncertainty. Real-world reliability requires physical trials.
+- [ ] **Acceptance check** — A reader can see what was tested, how many cases were hard, where the robot failed, and how much evidence supports the headline number.
+
+## First end-to-end demo
+
+Capture one desk, generate three layouts, and run the same policy on all three: an unobstructed transfer, a laptop near the arm path, and a tray beyond reach. Show the original capture beside each simulated layout, the expected behavior, the observed outcome and the replay. This proves the pipeline works. Estimating a reliable success rate takes a larger held-out sample.
