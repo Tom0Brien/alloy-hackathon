@@ -1,0 +1,474 @@
+"""Web wrapper for the whole pipeline: video -> USD scene -> edit -> robot + task -> adverse variations -> Antioch.
+
+    uv run python webapp/server.py          # then open http://127.0.0.1:8770
+
+Reuses, without changing them:
+  capture/overlay_server.py   Nick's video -> OpenAI reconstruction (/generate) and geometry checks (/check)
+  capture/usd_export.js       the shared USD writer (scene contract in docs/scene-interface.md)
+  pipeline/                   Tom's ingest, build, push and Antioch evaluation (clear_desk / clear_desk_mobile)
+  adaptive/                   Junpeng's adverse-variation designer (OpenAI if OPENAI_API_KEY is set, else offline)
+
+New here: the robot and bin are placed visually and written to the capture's sidecar; the initial (control) and a
+chosen adverse variation run on Antioch one after the other; results, review-camera videos and every downloaded
+artifact (telemetry .rrd, video, trajectories, images) are served back to the browser.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, unquote, urlparse
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+CAPTURE = REPO / "capture"
+sys.path.insert(0, str(CAPTURE))
+
+from overlay_server import check_scene, reconstruct
+from scene_review import surfaces
+from server import ROBOTS, api_key, desk_reference, slug
+
+PORT = int(os.environ.get("WEBAPP_PORT", "8770"))
+CAPTURES, RUNS, OUTPUTS, BUILD = REPO / "captures", REPO / "runs", REPO / "outputs", REPO / "build"
+SERVABLE = (OUTPUTS, RUNS, CAPTURES, BUILD)
+SHARED = {"/video.js": CAPTURE / "video.js", "/usd_export.js": CAPTURE / "usd_export.js",
+          "/renderer.js": CAPTURE / "overlay" / "renderer.js"}
+ROBOT_INFO = {
+    "franka_pedestal": "Franka on a pedestal beside the desk",
+    "compact_franka": "Compact mobile base with a Franka on a column",
+    "ridgeback_franka": "Clearpath Ridgeback with a Franka",
+}
+DEFAULT_TASK = "Place the designated target in the goal without contacting protected clutter."
+JOBS: dict[str, dict] = {}  # scene name -> {"envs": {env_id: state}, "order": [...], "thread": Thread}
+LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------- helpers
+CHILD_ENV = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+PIPELINE = [sys.executable, "-u", "-m", "pipeline"]  # tests swap this for a stand-in
+
+
+def run_py(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, *args], cwd=REPO, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=timeout, check=False, env=CHILD_ENV)
+
+
+def rel(path: Path) -> str:
+    return str(Path(path).resolve().relative_to(REPO)).replace("\\", "/")
+
+
+def example_scene() -> dict:
+    """A bundled scene in the editor's format, for trying the app without a video or an OpenAI key."""
+    scene = json.loads((REPO / "tests" / "fixtures" / "capture_result.json").read_text(encoding="utf-8"))
+    scene = {k: scene[k] for k in ("desk_width_cm", "desk_depth_cm", "desktop_shape", "attachments", "objects")}
+    desk = dict(name="Desktop", shape=scene["desktop_shape"], width=scene["desk_width_cm"],
+                depth=scene["desk_depth_cm"], height=3)
+    meshes = [surfaces(dict(p, x=0, y=0, z=0, yaw=0, tilt=0)) for p in [desk, *scene["objects"]]]
+    return dict(scene=scene, meshes=meshes, **check_scene(scene))
+
+
+def extremeness(row: dict, recipes: list[dict]) -> float:
+    """How far a variation pushes its factor, as a fraction of the factor's range (0 = control)."""
+    if not row.get("factor") or row.get("parameter") is None:
+        return 0.0
+    rng = next((r.get("range") for r in recipes if r.get("factor") == row["factor"]), None)
+    try:
+        value = float(row["parameter"])
+    except (TypeError, ValueError):
+        return 0.5
+    if rng and len(rng) == 2:
+        span = max(abs(float(rng[0])), abs(float(rng[1]))) or 1.0
+        return min(1.0, abs(value) / span)
+    return 0.5
+
+
+# ---------------------------------------------------------------- prepare: save, validate, design adverse variations
+def prepare(body: dict) -> dict:
+    name = slug(body.get("name", ""))
+    robot = body.get("robot", "franka_pedestal")
+    if robot not in ROBOTS:
+        raise ValueError(f"Robot must be one of {ROBOTS}.")
+    usda, sidecar = body.get("usda"), body.get("sidecar")
+    if not isinstance(usda, str) or not usda.startswith("#usda 1.0") or len(usda) > 5_000_000:
+        raise ValueError("Expected the exported USD text.")
+    if not isinstance(sidecar, dict):
+        raise ValueError("Expected the task sidecar.")
+    if not any(role == "target" for role in sidecar.get("roles", {}).values()) and not sidecar.get("targets"):
+        raise ValueError("Mark at least one object as a target.")
+    folder = CAPTURES / name
+    folder.mkdir(parents=True, exist_ok=True)
+    scene_path, side_path = folder / "scene.usda", folder / "scene.ingest.json"
+    scene_path.write_text(usda, encoding="utf-8")
+    sidecar = dict(sidecar, name=name, robot=dict(sidecar.get("robot", {}), type=robot))
+    side_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+
+    ingest = run_py(["-m", "pipeline", "ingest", rel(scene_path), "--robot", robot], timeout=180)
+    out = {"name": name, "scene": rel(scene_path), "sidecar": rel(side_path), "ingest_ok": ingest.returncode == 0,
+           "ingest_log": (ingest.stdout + ingest.stderr).strip()[-6000:]}
+    if ingest.returncode != 0:
+        return out
+    report = BUILD / f"{name}.ingest.json"
+    if report.exists():
+        out["ingest_report"] = rel(report)
+
+    count = max(2, min(12, int(body.get("count", 6))))
+    seed = int(body.get("seed", 1))
+    batch_dir = RUNS / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+    args = ["-m", "adaptive", rel(scene_path), rel(batch_dir), "--team-spec", "pipeline/spec.py",
+            "--sidecar", rel(side_path), "--robot", robot, "--task", str(body.get("task") or DEFAULT_TASK),
+            "--count", str(count), "--seed", str(seed)]
+    if body.get("designer") == "offline" or not api_key():
+        args.append("--offline")
+    design = run_py(args, timeout=600)
+    out["designer_log"] = (design.stdout + design.stderr).strip()[-4000:]
+    batch_file = batch_dir / "batch.json"
+    if design.returncode != 0 or not batch_file.exists():
+        out["designer_ok"] = False
+        return out
+    batch = json.loads(batch_file.read_text(encoding="utf-8"))
+    recipes = batch.get("recipes", [])
+    envs = []
+    for row in batch["environments"]:
+        spec = batch_dir / f"{row['environment_id']}.json"
+        envs.append({"id": row["environment_id"], "factor": row.get("factor"), "parameter": row.get("parameter"),
+                     "changes": row.get("changes", []), "spec": rel(spec) if spec.exists() else None,
+                     "extremeness": round(extremeness(row, recipes), 3),
+                     "control": not row.get("changes")})
+    control = next((e for e in envs if e["control"]), None)
+    adverse = max((e for e in envs if not e["control"]), key=lambda e: e["extremeness"], default=None)
+    out.update(designer_ok=True, batch_dir=rel(batch_dir), designer=batch.get("designer", {}),
+               recipes=recipes, environments=envs, suggested={"initial": control and control["id"],
+                                                              "adverse": adverse and adverse["id"]})
+    return out
+
+
+# ---------------------------------------------------------------- run on Antioch (one environment at a time)
+def _save(job: dict) -> None:
+    keep = {k: v for k, v in job.items() if k != "thread"}
+    (REPO / job["batch_dir"] / "webapp-job.json").write_text(json.dumps(keep, indent=2), encoding="utf-8")
+
+
+def start_runs(body: dict) -> dict:
+    name = slug(body.get("name", ""))
+    batch_dir = (REPO / str(body.get("batch_dir", ""))).resolve()
+    if RUNS.resolve() not in batch_dir.parents or not (batch_dir / "batch.json").exists():
+        raise ValueError("Prepare the scene first.")
+    runs = body.get("runs") or []
+    if not runs or not all(isinstance(r, dict) and r.get("env") and re.fullmatch(r"[a-z0-9-]{1,40}", str(r.get("label")))
+                           for r in runs):
+        raise ValueError("Choose the initial and adverse environments.")
+    seeds = max(1, min(10, int(body.get("seeds", 1))))
+    jitter = max(0.0, min(0.05, float(body.get("jitter", 0.0))))
+    drop = body.get("drop_pattern") if body.get("drop_pattern") in ("spread", "center") else None
+    with LOCK:
+        if any(j["thread"].is_alive() for j in JOBS.values() if j.get("thread")):
+            raise ValueError("A run is already in progress; wait for it to finish.")
+        envs, order = {}, []
+        for r in runs:
+            spec = batch_dir / f"{r['env']}.json"
+            if not spec.exists():
+                raise ValueError(f"No spec for {r['env']}.")
+            log = batch_dir / f"{r['label']}-{r['env']}.log"
+            envs[r["label"]] = {"label": r["label"], "env": r["env"], "title": str(r.get("title", r["label"]))[:200],
+                                "spec": rel(spec), "log": rel(log), "state": "queued", "started": None, "ended": None,
+                                "summary": None, "exit_code": None}
+            order.append(r["label"])
+        job = {"name": name, "batch_dir": rel(batch_dir), "created": time.time(), "envs": envs, "order": order,
+               "seeds": seeds, "jitter": jitter, "drop": drop}
+        _save(job)
+        job["thread"] = threading.Thread(target=_worker, args=(job,), daemon=True)
+        JOBS[name] = job
+        job["thread"].start()
+    return status(name)
+
+
+def _worker(job: dict) -> None:
+    for label in job["order"]:
+        st = job["envs"][label]
+        st["state"], st["started"] = "running", time.time()
+        _save(job)
+        args = [*PIPELINE, "all", st["spec"], "--seeds", str(job["seeds"])]
+        if job["jitter"] and label != "initial":
+            args += ["--jitter", str(job["jitter"])]
+        if job["drop"]:
+            args += ["--drop-pattern", job["drop"]]
+        log = REPO / st["log"]
+        try:
+            with log.open("w", encoding="utf-8") as handle:
+                handle.write("$ python -m pipeline " + " ".join(args[len(PIPELINE):]) + "\n")
+                handle.flush()
+                proc = subprocess.run(args, cwd=REPO, stdout=handle, stderr=subprocess.STDOUT, check=False, env=CHILD_ENV)
+            st["exit_code"] = proc.returncode
+        except OSError as error:
+            st["exit_code"] = -1
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(f"\nwebapp: could not start the pipeline: {error}\n")
+        found = re.findall(r"summary\s+(\S+summary\.json)", log.read_text(encoding="utf-8", errors="replace"))
+        st["summary"] = found[-1].replace("\\", "/") if found else None
+        st["ended"] = time.time()
+        st["state"] = "done" if st["summary"] else "failed"
+        _save(job)
+
+
+def _load(name: str) -> dict | None:
+    if name in JOBS:
+        return JOBS[name]
+    saved = sorted(RUNS.glob(f"{name}-*/webapp-job.json"), key=lambda p: p.stat().st_mtime)
+    return json.loads(saved[-1].read_text(encoding="utf-8")) if saved else None
+
+
+def jobs() -> list[dict]:
+    found = []
+    for path in sorted(RUNS.glob("*/webapp-job.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        found.append({"name": job["name"], "batch_dir": job["batch_dir"], "created": job["created"],
+                      "labels": job["order"], "states": [job["envs"][k]["state"] for k in job["order"]]})
+    return found
+
+
+def _artifacts(run_dir: Path) -> list[dict]:
+    files = []
+    if run_dir.exists():
+        for p in sorted(run_dir.rglob("*")):
+            if p.is_file():
+                kind = ("telemetry" if p.suffix == ".rrd" else "video" if p.suffix in (".mp4", ".webm") else
+                        "frames" if p.name == "video_frames.zip" else "image" if p.suffix in (".png", ".jpg") else
+                        "data" if p.suffix in (".json", ".jsonl", ".csv", ".mcap") else
+                        "log" if p.suffix in (".log", ".txt") else "file")
+                files.append({"name": str(p.relative_to(run_dir)).replace("\\", "/"), "path": rel(p), "kind": kind,
+                              "bytes": p.stat().st_size})
+    return files
+
+
+def _ffmpeg() -> str | None:
+    import shutil
+
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001 - optional
+        return None
+
+
+def _video_for(run_dir: Path, reported: str | None) -> dict | None:
+    """An MP4 if there is (or can be made) one, else the JPEG frame archive for the in-browser player."""
+    if reported and (REPO / reported).exists():
+        return {"mp4": rel(REPO / reported)}
+    if not run_dir.exists():
+        return None
+    mp4 = next(iter(sorted(run_dir.rglob("*.mp4"))), None)
+    if mp4:
+        return {"mp4": rel(mp4)}
+    frames = next(iter(sorted(run_dir.rglob("video_frames.zip"))), None)
+    if not frames:
+        return None
+    ffmpeg = _ffmpeg()
+    if ffmpeg:
+        import tempfile
+
+        target = frames.with_name("video.mp4")
+        try:
+            with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(frames) as archive:
+                archive.extractall(tmp)
+                fps_file = Path(tmp) / "fps.txt"
+                fps = fps_file.read_text().strip() if fps_file.exists() else "30"
+                subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-framerate", fps, "-i",
+                                str(Path(tmp) / "frame_%05d.jpg"), "-c:v", "libx264", "-crf", "20", "-pix_fmt",
+                                "yuv420p", "-movflags", "+faststart", str(target)], check=True, timeout=300)
+            return {"mp4": rel(target), "frames": rel(frames)}
+        except (OSError, subprocess.SubprocessError, zipfile.BadZipFile):
+            pass
+    return {"frames": rel(frames)}
+
+
+def status(name: str) -> dict:
+    name = slug(name)
+    job = _load(name)
+    if not job:
+        raise ValueError("No runs recorded for this scene yet.")
+    thread = job.get("thread")
+    out = {"name": name, "batch_dir": job["batch_dir"], "running": bool(thread and thread.is_alive()),
+           "seeds": job["seeds"], "jitter": job["jitter"], "envs": []}
+    for label in job["order"]:
+        st = dict(job["envs"][label])
+        if st["state"] == "running" and not out["running"]:
+            st["state"] = "interrupted"  # the server stopped mid-run
+        log = REPO / st["log"]
+        st["log_tail"] = log.read_text(encoding="utf-8", errors="replace")[-5000:] if log.exists() else ""
+        st["elapsed_s"] = round((st["ended"] or time.time()) - st["started"]) if st["started"] else 0
+        if st["summary"] and (REPO / st["summary"]).exists():
+            summary = json.loads((REPO / st["summary"]).read_text(encoding="utf-8"))
+            out_dir = (REPO / st["summary"]).parent
+            st["invocation_id"] = summary.get("invocation_id")
+            st["output_dir"] = rel(out_dir)
+            st["runs"] = []
+            for r in summary.get("runs", []):
+                run_dir = out_dir / r["run_id"]
+                results = r.get("results") or {}
+                st["runs"].append({k: r.get(k) for k in ("run_id", "outcome", "seed", "drop_pattern", "cans_cleared",
+                                                         "cans_total", "failures", "error")} |
+                                  {"clutter_contacts": results.get("clutter_contacts"),
+                                   "video": _video_for(run_dir, r.get("video")), "artifacts": _artifacts(run_dir)})
+        out["envs"].append(st)
+    return out
+
+
+def bundle(name: str) -> tuple[str, bytes]:
+    """Everything for one scene's latest run: specs, logs, summaries and every downloaded artifact."""
+    import io
+
+    job = _load(slug(name))
+    if not job:
+        raise ValueError("No runs recorded for this scene yet.")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for label in job["order"]:
+            st = job["envs"][label]
+            for key in ("spec", "log"):
+                if (REPO / st[key]).exists():
+                    archive.write(REPO / st[key], f"{label}/{Path(st[key]).name}")
+            if st.get("summary") and (REPO / st["summary"]).exists():
+                out_dir = (REPO / st["summary"]).parent
+                for p in out_dir.rglob("*"):
+                    if p.is_file():
+                        archive.write(p, f"{label}/antioch/{p.relative_to(out_dir).as_posix()}")
+    return f"{slug(name)}-results.zip", buffer.getvalue()
+
+
+# ---------------------------------------------------------------- HTTP
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(HERE), **kwargs)
+
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, fmt, *args):  # quieter console: API calls only
+        if "/api/" in (args[0] if args else ""):
+            super().log_message(fmt, *args)
+
+    def reply(self, code: int, payload) -> None:
+        data = json.dumps(payload, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_file(self, path: Path, download: bool = False) -> None:
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        if download:
+            self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def safe_path(self, value: str) -> Path:
+        path = (REPO / unquote(value)).resolve()
+        if not any(base.resolve() in path.parents for base in SERVABLE) or not path.is_file() or path.name == ".env":
+            raise ValueError("No such file.")
+        return path
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        query = parse_qs(url.query)
+        try:
+            if url.path in SHARED:
+                return self.send_file(SHARED[url.path])
+            if url.path == "/api/config":
+                return self.reply(200, {"robots": [{"id": r, "label": ROBOT_INFO.get(r, r)} for r in ROBOTS],
+                                        "openai": bool(api_key()), "task": DEFAULT_TASK})
+            if url.path == "/api/status":
+                return self.reply(200, status(query.get("name", [""])[0]))
+            if url.path == "/api/jobs":
+                return self.reply(200, {"jobs": jobs()})
+            if url.path == "/api/bundle":
+                filename, data = bundle(query.get("name", [""])[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.end_headers()
+                self.wfile.write(data)
+                return None
+            if url.path.startswith("/files/"):
+                return self.send_file(self.safe_path(url.path[len("/files/"):]), download="download" in query)
+            if url.path == "/api/frames":
+                with zipfile.ZipFile(self.safe_path(query["zip"][0])) as archive:
+                    names = sorted(n for n in archive.namelist() if n.lower().endswith(".jpg"))
+                    fps = float(archive.read("fps.txt").decode().strip()) if "fps.txt" in archive.namelist() else 30.0
+                return self.reply(200, {"count": len(names), "fps": fps})
+            if url.path == "/api/frame":
+                with zipfile.ZipFile(self.safe_path(query["zip"][0])) as archive:
+                    names = sorted(n for n in archive.namelist() if n.lower().endswith(".jpg"))
+                    data = archive.read(names[max(0, min(len(names) - 1, int(query["i"][0])))])
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return None
+        except (ValueError, KeyError, zipfile.BadZipFile) as error:
+            return self.reply(400, {"error": str(error)})
+        return super().do_GET()
+
+    def do_POST(self):
+        host = self.headers.get("Host")
+        if host not in {f"localhost:{PORT}", f"127.0.0.1:{PORT}"} or self.headers.get("Origin") != f"http://{host}":
+            return self.reply(403, {"error": f"Open the app at http://127.0.0.1:{PORT}"})
+        try:
+            size = int(self.headers.get("Content-Length", 0))
+            if not 0 < size <= 14_000_000:
+                return self.reply(413, {"error": "Request too large or empty."})
+            body = json.loads(self.rfile.read(size))
+            if self.path == "/generate":
+                images = body["images"]
+                if not isinstance(images, list) or not 1 <= len(images) <= 6 or not all(
+                        isinstance(s, str) and re.fullmatch(r"data:image/jpeg;base64,[A-Za-z0-9+/]+=*", s) for s in images):
+                    raise ValueError("Provide one to six JPEG frames.")
+                key = api_key()
+                if not key:
+                    return self.reply(503, {"error": "Set OPENAI_API_KEY in the repository .env (or use the example scene)."})
+                result = reconstruct(images, desk_reference(body.get("reference", {})), key)
+            elif self.path == "/check":
+                result = check_scene(body)
+            elif self.path == "/api/example":
+                result = example_scene()
+            elif self.path == "/api/prepare":
+                result = prepare(body)
+            elif self.path == "/api/run":
+                result = start_runs(body)
+            else:
+                return self.reply(404, {"error": "Unknown endpoint."})
+            self.reply(200, result)
+        except HTTPError as exc:
+            self.reply(502, {"error": f"Vision request failed (HTTP {exc.code}). Check the key, model access and quota."})
+        except (URLError, TimeoutError):
+            self.reply(502, {"error": "Vision request timed out or could not connect."})
+        except (TypeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            self.reply(400, {"error": str(exc)})
+
+
+if __name__ == "__main__":
+    print(f"Open http://127.0.0.1:{PORT}", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

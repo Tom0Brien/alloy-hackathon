@@ -29,6 +29,13 @@ Results land in `outputs/<invocation>/` (`summary.json`, per-run `video.mp4`, tr
 
 `uv run pytest` covers both sides, including `tests/test_capture_integration.py`. That test runs the capture tool's real exporter (needs `node`) on a stored model response and ingests the result, so changes to the capture tool that break the handoff fail it.
 
+## Web app: the whole flow in one page
+
+`uv run python webapp/server.py`, then open http://127.0.0.1:8770. Video → reconstructed scene → drag objects
+→ pick the robot → click targets, goal bin and robot position → validate and design variations → run the
+initial and an adverse scenario on Antioch → watch both videos side by side and download the telemetry
+(`.rrd`), video and trajectories. See [`webapp/README.md`](webapp/README.md).
+
 ## Adaptive scene variations
 
 `adaptive/` takes a captured scene and generates layout variations of it: targets moved, distances to clutter,

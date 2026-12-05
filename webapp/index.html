@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nines · scene to simulation</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body class="step-1">
+<header>
+  <div class="brand"><b>Nines</b><span>video → scene → task → Antioch</span></div>
+  <ol id="steps">
+    <li><button data-step="1"><i>1</i>Capture</button></li>
+    <li><button data-step="2"><i>2</i>Layout</button></li>
+    <li><button data-step="3"><i>3</i>Robot</button></li>
+    <li><button data-step="4"><i>4</i>Task</button></li>
+    <li><button data-step="5"><i>5</i>Simulate</button></li>
+    <li><button data-step="6"><i>6</i>Results</button></li>
+  </ol>
+  <div id="health"></div>
+</header>
+
+<main>
+  <section id="stage">
+    <div id="frames" class="frames"></div>
+    <div id="empty" class="empty">
+      <p><b>Start with a walkaround video or a photo of the desk.</b></p>
+      <p>Or try the bundled example scene.</p>
+    </div>
+    <canvas id="view" hidden></canvas>
+    <div id="viewTools" class="viewtools" hidden>
+      <button id="top" type="button">Top</button><button id="orbit" type="button">3D</button>
+      <span id="hint"></span>
+    </div>
+    <section id="results" hidden></section>
+  </section>
+
+  <aside id="panel">
+    <!-- 1 Capture -->
+    <div class="pane" data-pane="1">
+      <h2>Capture the workspace</h2>
+      <p class="muted">A 10–20 s walkaround video (or one photo). Frames are sampled in the browser and sent to Nick's
+        reconstruction (OpenAI vision), which returns the desk and objects as a USD scene.</p>
+      <label class="file">Video or photo<input id="source" type="file" accept="video/*,image/*"></label>
+      <fieldset>
+        <legend>Known desk size (optional, improves scale)</legend>
+        <div class="row3">
+          <label>Width cm<input id="width" type="number" min="20" max="400" step="1"></label>
+          <label>Depth cm<input id="depth" type="number" min="20" max="300" step="1"></label>
+          <label>Height cm<input id="refHeight" type="number" min="30" max="110" step="1" value="74"></label>
+        </div>
+      </fieldset>
+      <button id="generate" class="primary" disabled>Reconstruct scene</button>
+      <button id="example" type="button">Use the example scene</button>
+      <p id="status" class="status"></p>
+    </div>
+
+    <!-- 2 Layout -->
+    <div class="pane" data-pane="2" hidden>
+      <h2>Adjust the layout</h2>
+      <p class="muted">Drag an object to move it. Drag empty space to orbit; scroll to zoom. Placement is checked
+        for overlaps and support as you go.</p>
+      <label>Object<select id="selected"></select></label>
+      <div class="row3">
+        <label>X cm<input id="x" type="number" step="0.5"></label>
+        <label>Y cm<input id="y" type="number" step="0.5"></label>
+        <label>Yaw °<input id="angle" type="number" step="1"></label>
+      </div>
+      <p id="issues" class="status"></p>
+      <div class="buttons">
+        <button id="downloadUsd" type="button">Download USD</button>
+        <button class="primary next" data-next="3">Choose robot →</button>
+      </div>
+    </div>
+
+    <!-- 3 Robot -->
+    <div class="pane" data-pane="3" hidden>
+      <h2>Choose the robot</h2>
+      <div id="robots" class="cards"></div>
+      <div class="buttons"><button class="primary next" data-next="4">Define the task →</button></div>
+    </div>
+
+    <!-- 4 Task -->
+    <div class="pane" data-pane="4" hidden>
+      <h2>Define the task</h2>
+      <label>Task<textarea id="task" rows="2"></textarea></label>
+      <div class="segmented" id="modes">
+        <button data-mode="target" class="on">Mark targets</button>
+        <button data-mode="bin">Place goal</button>
+        <button data-mode="robot">Place robot</button>
+        <button data-mode="move">Move objects</button>
+      </div>
+      <p id="modeHint" class="hint"></p>
+      <div class="block">
+        <h3>Objects</h3>
+        <div id="roles" class="roles"></div>
+      </div>
+      <div class="block">
+        <h3>Goal</h3>
+        <div class="kv"><span id="binInfo"></span><button id="binAuto" class="link">Auto</button></div>
+        <label id="binSurfaceRow" hidden>Goal surface<select id="binSurface"><option value="floor">Floor bin</option><option value="desk">Desk bin</option></select></label>
+      </div>
+      <div class="block">
+        <h3>Robot</h3>
+        <div class="kv"><span id="robotInfo"></span><button id="robotAuto" class="link">Auto</button></div>
+        <label id="yawRow" hidden>Heading °<input id="robotYaw" type="number" step="15" value="0"></label>
+      </div>
+      <label>Desk height cm<input id="deskHeight" type="number" min="30" max="110" step="1" value="74"></label>
+      <ul id="taskIssues" class="issues"></ul>
+      <div class="buttons"><button class="primary next" data-next="5">Simulate →</button></div>
+    </div>
+
+    <!-- 5 Simulate -->
+    <div class="pane" data-pane="5" hidden>
+      <h2>Initial and adverse scenarios</h2>
+      <p class="muted">Validates the scene with Tom's ingest, then Junpeng's designer proposes layout variations.
+        The control is the initial scenario; the most extreme variation is suggested as the adverse one.</p>
+      <div class="row3">
+        <label>Scene name<input id="sceneName" type="text" maxlength="60"></label>
+        <label>Variations<input id="count" type="number" min="2" max="12" value="6"></label>
+        <label>Designer<select id="designer"><option value="openai">OpenAI</option><option value="offline">Offline</option></select></label>
+      </div>
+      <button id="prepare" class="primary">Validate and design scenarios</button>
+      <div id="prepOut"></div>
+      <div id="runBox" hidden>
+        <div class="row3">
+          <label>Seeds per scenario<input id="seeds" type="number" min="1" max="5" value="1"></label>
+          <label>Adverse jitter mm<input id="jitter" type="number" min="0" max="50" step="1" value="0"></label>
+          <span></span>
+        </div>
+        <button id="run" class="primary">Run on Antioch</button>
+        <div id="runStatus"></div>
+      </div>
+    </div>
+
+    <!-- 6 Results -->
+    <div class="pane" data-pane="6" hidden>
+      <h2>Results</h2>
+      <p class="muted">Review-camera video of the robot in each scenario, the verdicts, and every artifact Antioch
+        recorded: the telemetry recording (<code>.rrd</code>, open with <code>uv run rerun file.rrd</code>), the
+        video, trajectories and images.</p>
+      <div class="buttons">
+        <button id="playBoth" type="button">▶ Play side by side</button>
+        <a id="bundle" class="button" href="#">Download everything (.zip)</a>
+      </div>
+      <label>Earlier runs<select id="history"><option value="">—</option></select></label>
+      <p class="hint">Next: iterate with Alloy and train on the trials (not part of this app).</p>
+    </div>
+  </aside>
+</main>
+
+<script src="/video.js"></script>
+<script src="/usd_export.js"></script>
+<script src="view.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
