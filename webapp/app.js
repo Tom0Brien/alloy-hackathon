@@ -564,7 +564,13 @@ function specScene(spec, base) {
   const extras = [], mobileSpec = !!spec.robot?.start;
   extras.push(box('floor', 'floor', W / 2, D / 2, -H - 1, Math.max(W, D) + (mobileSpec ? 300 : 80), Math.max(W, D) + (mobileSpec ? 300 : 80), 2, COLORS.floor, {under: true, frame: false, pickable: false}));
   for (const [x, y] of [[4, 4], [W - 4, 4], [4, D - 4], [W - 4, D - 4]]) extras.push(box('leg', 'leg', x, y, -(H + 3) / 2, 5, 5, H - 3, COLORS.leg, {under: true}));
-  for (const b of [...(spec.clutter || []), ...(spec.obstacles || [])]) {
+  // The simulator gets the captured shapes (webapp/run_scene.py publishes the designer's USD), so draw the
+  // scene's own objects; only a spec with no matching scene falls back to its boxes.
+  const captured = S.scene && Math.abs(S.scene.desk_width_cm - W) < 1 && Math.abs(S.scene.desk_depth_cm - D) < 1;
+  if (captured) S.scene.objects.forEach((o, i) => {
+    if (S.roles.get(S.rootOf.get(o.name)) !== 'target') extras.push({...o, kind: 'captured', mesh: S.meshes[i + 1], color: COLORS.clutter});
+  });
+  for (const b of [...(captured ? [] : spec.clutter || []), ...(spec.obstacles || [])]) {
     const [x0, y0, z0] = b.min, [x1, y1, z1] = b.max;
     extras.push(box(b.name, 'block', (tx(x0) + tx(x1)) / 2, (ty(y0) + ty(y1)) / 2, (tz(z0) + tz(z1)) / 2, (x1 - x0) * 100, (y1 - y0) * 100, (z1 - z0) * 100, COLORS.clutter));
   }

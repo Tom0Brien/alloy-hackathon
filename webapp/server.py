@@ -56,6 +56,7 @@ LOCK = threading.Lock()
 # ---------------------------------------------------------------- helpers
 CHILD_ENV = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
 PIPELINE = [sys.executable, "-u", "-m", "pipeline"]  # tests swap this for a stand-in
+RUN_SCENE = [sys.executable, "-u", str(HERE / "run_scene.py")]  # evaluates a scenario's captured-geometry USD
 
 
 def run_py(args: list[str], timeout: int = 600) -> subprocess.CompletedProcess:
@@ -230,7 +231,10 @@ def _worker(job: dict) -> None:
         st = job["envs"][label]
         st["state"], st["started"] = "running", time.time()
         _save(job)
-        args = [*PIPELINE, "all", st["spec"], "--seeds", str(job["seeds"])]
+        usd = (REPO / st["spec"]).with_suffix(".usda")
+        # Prefer the designer's USD: it keeps the captured shapes (a laptop stays a laptop). `pipeline all`
+        # rebuilds the scene from the spec, where everything but the targets is a box.
+        args = ([*RUN_SCENE, rel(usd), st["spec"]] if usd.exists() else [*PIPELINE, "all", st["spec"]]) + ["--seeds", str(job["seeds"])]
         if job["jitter"] and label != "initial":
             args += ["--jitter", str(job["jitter"])]
         if job["drop"]:
@@ -238,7 +242,7 @@ def _worker(job: dict) -> None:
         log = REPO / st["log"]
         try:
             with log.open("w", encoding="utf-8") as handle:
-                handle.write("$ python -m pipeline " + " ".join(args[len(PIPELINE):]) + "\n")
+                handle.write("$ python " + " ".join(args[1:]) + "\n")
                 handle.flush()
                 env = {**CHILD_ENV, "PIPELINE_ALLOY": "1" if job.get("alloy") else "0"}
                 proc = subprocess.run(args, cwd=REPO, stdout=handle, stderr=subprocess.STDOUT, check=False, env=env)
