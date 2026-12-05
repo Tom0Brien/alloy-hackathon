@@ -61,3 +61,7 @@ flowchart TD
 ## First end-to-end demo
 
 Capture one desk, generate three layouts, and run the same policy on all three: an unobstructed transfer, a laptop near the arm path, and a tray beyond reach. Show the original capture beside each simulated layout, the expected behavior, the observed outcome and the replay. This proves the pipeline works. Estimating a reliable success rate takes a larger held-out sample.
+
+## AI-TOOLS USED
+
+Antioch, Astra 6.2, Alloy
