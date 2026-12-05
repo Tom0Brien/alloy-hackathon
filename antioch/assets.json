@@ -1,0 +1,156 @@
+[
+  {
+    "name": "scenes/warehouse/pallet-storage",
+    "version": "2.0.0",
+    "sha256": "e35fe7ea56de8ff256b7f4b6ec6b7a270bd6b82d39432140dd54e35735eed503",
+    "group": "Scenes",
+    "notes": "Two layouts: cross aisle and bulk storage. Visual environment; add task-specific colliders."
+  },
+  {
+    "name": "scenes/factory/brake-caliper-line",
+    "version": "1.0.0",
+    "sha256": "d7c53567f17ed75609cf894a6eed3dc9b59418dd6e2d9ca3d9f282e465089bf7",
+    "group": "Scenes",
+    "notes": "Four-station factory, robot arms, conveyors, guarding and AMR. Floor collider; no production controller or people."
+  },
+  {
+    "name": "scenes/outdoors/woodland",
+    "version": "1.0.0",
+    "sha256": "88fc08a873fc602a9b1563e39881484a5ca632d1ffbc1de2c80af0309f791e52",
+    "group": "Scenes",
+    "notes": "Woodland, meadow and paths; trunk colliders. No drone or person included."
+  },
+  {
+    "name": "scenes/interiors/home-kitchen",
+    "version": "1.0.0",
+    "sha256": "0ccf32dda09842b8cbdc814314676585536f0c0d8c0ce88e75bd20c6a72183d3",
+    "group": "Scenes",
+    "notes": "Domestic kitchen for scene composition. Visual geometry; add collision for interaction."
+  },
+  {
+    "name": "scenes/interiors/hospital-ward",
+    "version": "1.0.0",
+    "sha256": "23f50b57c9695591f494f4bab876802a8869fe818167b7970847da85336e7a82",
+    "group": "Scenes",
+    "notes": "One hospital environment with collision geometry. Public AWS RoboMaker conversion; notices retained."
+  },
+  {
+    "name": "scenes/outdoors/pondicherry",
+    "version": "1.0.0",
+    "sha256": "311949ef762622d85d229929497871269711248fbb8dd4f57dab431644f88748",
+    "group": "Scenes",
+    "notes": "Scanned outdoor street with collision mesh. Niantic Spatial, CC BY 4.0; attribution required."
+  },
+  {
+    "name": "robots/so101-follower",
+    "version": "v2",
+    "sha256": "ec7012281b2bbdd49cece48fad9cfe3ad99797a4dbc1b31485432727014515b5",
+    "group": "Robots",
+    "notes": "Six-joint articulated follower used by the optional starter. Cloud motion/replay/bridge checked; physical calibration remains onsite."
+  },
+  {
+    "name": "robots/sidewalk-delivery-six-wheel",
+    "version": "1.0.0",
+    "sha256": "e23aa779d413924a224306637c16668dde8a6f66987e7c1fb5ec9f2698b5dbcf",
+    "group": "Robots",
+    "notes": "Unbranded six-wheel delivery robot with suspension, opening lid and lights. Bring your own controller."
+  },
+  {
+    "name": "hackathon/so101-workcell",
+    "version": "1.0.1",
+    "sha256": "d777e7109450d72236de2683dd664b103b0021c27d540d1555eff27899c3d44e",
+    "group": "Manipulation",
+    "notes": "60 x 50 cm tabletop with top surface at 42 cm and four correctly placed legs. Static colliders; Isaac Sim geometry, cube-support physics, and renders checked. Fixes the transform-order bug in 1.0.0. Adjust robot/object mounting height."
+  },
+  {
+    "name": "hackathon/so101-cube-set",
+    "version": "1.0.0",
+    "sha256": "e93f4f82760f3375557104790dc88a7ab0b7d65e25e21a0f19d869da6c700201",
+    "group": "Manipulation",
+    "notes": "25, 40 and 55 mm cubes with authored masses and box colliders."
+  },
+  {
+    "name": "objects/lab/vial-rack",
+    "version": "1.0.0-alloy.1",
+    "sha256": "ec3c828f82acdc5952334e717ed271077707e3687a3fd8d981ded5889bbfe0d6",
+    "group": "Manipulation",
+    "notes": "19 \u00d7 10 cm vial rack. Repaired plain-blue material; visual-only."
+  },
+  {
+    "name": "objects/lab/vial-2ml",
+    "version": "1.0.0-alloy.1",
+    "sha256": "eb2d6cbcbc974d81f10a02c96e1549e625bbe2b45f8b2f3a3e5477d45ce34d9e",
+    "group": "Manipulation",
+    "notes": "2 ml vial geometry. Repaired opaque material; visual-only."
+  },
+  {
+    "name": "objects/manipulation/geometric-blocks",
+    "version": "1.0.0-alloy.1",
+    "sha256": "9826cfa639915350895e4a18ca20acf577274361f16ba19cf67ed5a90a24a5ac",
+    "group": "Manipulation",
+    "notes": "18 shapes: blocks, sphere, cylinders, prisms, wedge, cone and pyramid. Repaired plain colors; visual-only."
+  },
+  {
+    "name": "kits/warehouse/pallet-loads",
+    "version": "1.0.0",
+    "sha256": "320ad6e9e845c716003e3d7e4060163a9767cfc0ef202b0c0d1aff9c9e8e00dd",
+    "group": "Building blocks",
+    "notes": "19 components: totes, drums, boxes, wrapped loads and roll cage. No physics."
+  },
+  {
+    "name": "kits/warehouse/pallet-racking",
+    "version": "1.0.0",
+    "sha256": "3c7acc1cc70d423c991221d2ab13620ce72e50c000b1c7988e2dc80309fe2e1f",
+    "group": "Building blocks",
+    "notes": "18 components: frames, beams, decks, spacers, guards and labels. No physics."
+  },
+  {
+    "name": "kits/warehouse/safety-props",
+    "version": "1.0.0",
+    "sha256": "6a94afa9c4570d186ab3e84543403cb1a5ecace23f4a0265f9b3b8b3dc01d2c3",
+    "group": "Building blocks",
+    "notes": "21 components: barriers, signs, guards, arrows, markings and a painted-reflection mirror. No physics."
+  },
+  {
+    "name": "mechanisms/drawer-workbench",
+    "version": "1.0.0",
+    "sha256": "3c257c1ee0252bbe7e415ca3436d24addfca3dceffc8654b9e66dac65bd299bc",
+    "group": "Mechanisms",
+    "notes": "Articulated drawer/workbench with drives and colliders."
+  },
+  {
+    "name": "mechanisms/hinged-waste-bin",
+    "version": "1.0.0",
+    "sha256": "0587c7cb8af7069a3e555d2ddd0b867fe86f05bde3c6fc5002d935859271d32f",
+    "group": "Mechanisms",
+    "notes": "Driven hinged lid and colliders."
+  },
+  {
+    "name": "mechanisms/industrial-cabinet",
+    "version": "1.0.0",
+    "sha256": "aaba0b5504529fc6e48a6afbb8240fc9fff26ae9044ceed905bda56be31aeef5",
+    "group": "Mechanisms",
+    "notes": "Articulated cabinet with drives and colliders."
+  },
+  {
+    "name": "mechanisms/linear-stage",
+    "version": "1.0.0",
+    "sha256": "2a9de1a41e5cadb2767fdc3935688c9f2f3c9a7000f2d51226276584b7634fcd",
+    "group": "Mechanisms",
+    "notes": "Driven linear stage with colliders."
+  },
+  {
+    "name": "mechanisms/parallel-gripper",
+    "version": "1.0.0",
+    "sha256": "ebabdf5540c5617189f7e2a8e9a934136f89e9d91174acb76160f253ca956df7",
+    "group": "Mechanisms",
+    "notes": "Driven gripper mechanism with colliders."
+  },
+  {
+    "name": "mechanisms/safety-gate",
+    "version": "1.0.0",
+    "sha256": "5b88136bc00394ac6efbae0b0e609b8ce1f1cae74f11dfec37b73438eb6ae703",
+    "group": "Mechanisms",
+    "notes": "Driven safety gate with colliders."
+  }
+]

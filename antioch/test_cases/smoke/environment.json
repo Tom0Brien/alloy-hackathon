@@ -1,0 +1,9 @@
+{
+  "source": "smallest possible test: one block in front of the robot",
+  "frame": "robot",
+  "robot_base": {"xy": [0, 0], "yaw_deg": 0},
+  "objects": [
+    {"name": "block", "shape": "box", "size": [0.10, 0.016, 0.016], "xy": [0.21, 0.02], "yaw_deg": 0,
+     "mass_kg": 0.03, "friction": 0.9, "movable": true}
+  ]
+}

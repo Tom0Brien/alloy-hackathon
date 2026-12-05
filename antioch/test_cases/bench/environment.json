@@ -1,0 +1,13 @@
+{
+  "source": "hypothetical output of the image back end: lab bench photo, ArUco marker at the table corner",
+  "frame": "table",
+  "robot_base": {"xy": [0.05, 0.30], "yaw_deg": -90},
+  "objects": [
+    {"name": "tube", "shape": "box", "size": [0.115, 0.016, 0.016], "xy": [0.07, 0.09], "yaw_deg": -90,
+     "mass_kg": 0.035, "friction": 0.8, "movable": true},
+    {"name": "mug", "shape": "cylinder", "radius": 0.04, "height": 0.09, "xy": [-0.07, 0.15],
+     "mass_kg": 0.25, "friction": 0.6, "movable": true},
+    {"name": "rack", "shape": "box", "size": [0.05, 0.05, 0.05], "xy": [-0.05, 0.00], "yaw_deg": 0,
+     "movable": false}
+  ]
+}

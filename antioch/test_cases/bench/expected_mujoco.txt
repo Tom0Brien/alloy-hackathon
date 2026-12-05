@@ -1,0 +1,10 @@
+=== bench-local  'put the test tube in the tray slot'  backend=mujoco  run=None  (0.2 s) ===
+  PASS  nominal                    score  0.25  worst: lifted:tube             
+  PASS  tube-turned-80deg          score  0.29  worst: at_pose:tube            
+  FAIL  slippery-heavy-tube        score  2.00  worst: at_pose:tube              failed: at_pose:tube
+  PASS  camera-miscalibrated       score  0.57  worst: at_pose:tube            
+  PASS  tube-off-by-3cm            score  0.34  worst: at_pose:tube            
+  FAIL  mug-left-in-the-path       score  7.06  worst: undisturbed:mug           failed: undisturbed:mug
+  PASS  worst-combo                score  0.99  worst: at_pose:tube            
+5/7 passed. Weighted failure rate 0.0214 +/- 0.0149. Worst case: mug-left-in-the-path.  Isaac/MuJoCo agreement 7/7
+Report: outputs/antioch_api/bench-local/report.json   Alloy: 7 MCAP files in alloy_upload/bench-local

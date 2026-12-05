@@ -1,0 +1,12 @@
+{
+  "source": "hypothetical output of the adverse-scenario algorithm (environment frame; weights = p/q)",
+  "cases": [
+    {"id": "tube-turned-80deg",     "weight": 0.40, "objects": {"tube": {"dyaw_deg": 80}}},
+    {"id": "slippery-heavy-tube",   "weight": 0.10, "objects": {"tube": {"friction": 0.30, "mass_kg": 0.09}}},
+    {"id": "camera-miscalibrated",  "weight": 0.30, "camera": {"dx": -0.009, "dy": -0.006, "dyaw_deg": 8}},
+    {"id": "tube-off-by-3cm",       "weight": 0.20, "objects": {"tube": {"dx": -0.025, "dy": -0.015}}},
+    {"id": "mug-left-in-the-path",  "weight": 0.05, "objects": {"mug": {"x": 0.15, "y": 0.02}}},
+    {"id": "worst-combo",           "weight": 0.01, "objects": {"tube": {"dyaw_deg": 60, "friction": 0.35}},
+                                                    "camera": {"dx": -0.009, "dy": -0.006, "dyaw_deg": 8}}
+  ]
+}

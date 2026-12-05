@@ -1,0 +1,7 @@
+{
+  "name": "put the test tube in the tray slot",
+  "steps": [
+    {"type": "pick_place", "object": "tube", "goal": {"xy": [0.22, 0.18], "yaw_deg": -45},
+     "tolerance": {"pos_m": 0.008, "yaw_deg": 12}}
+  ]
+}

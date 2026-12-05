@@ -1,0 +1,15 @@
+name: Starter checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  local:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run python scripts/setup_project.py
+      - run: uv run pytest -q
+      - run: uv run ruff check so101 sim examples tests scripts
+      - run: uv run antioch scenario collect

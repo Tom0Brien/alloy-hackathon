@@ -1,0 +1,25 @@
+[project]
+name = "alloy-hackathon"
+version = "0.1.0"
+description = "Antioch onboarding and SO-101 teleoperation, demonstrations, and replay"
+requires-python = ">=3.12,<3.13"
+dependencies = ["antioch-sim[isaac-sim]==0.6.21"]
+
+[project.optional-dependencies]
+hardware = ["lerobot[feetech,hardware]==0.6.1"]
+dataset = ["lerobot[dataset]==0.6.1"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "ruff>=0.12,<1"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[[tool.uv.index]]
+name = "antioch"
+url = "https://packages.antioch.com/simple/"
+

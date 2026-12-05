@@ -1,0 +1,27 @@
+schema_version: 6
+id: alloy-REPLACE-WITH-UNIQUE-ID
+name: Alloy hackathon
+organization_id: org_HnzN6KJUhcYpReO2
+scenario_paths: [sim]
+services:
+  sim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    resources:
+      gpu: rtx-pro-6000
+    sync:
+      - source: so101
+        target: /workspace/project/so101
+      - source: sim
+        target: /workspace/project/sim
+    ports:
+      - name: teleop
+        port: 56321
+        protocol: tcp
+        direction: client-to-service
+suites:
+  smoke:
+    description: Stock physics check; no organization assets needed
+    select:
+      - tags: [smoke]
