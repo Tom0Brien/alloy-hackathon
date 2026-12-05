@@ -470,15 +470,18 @@ function renderPrepared() {
     return;
   }
   const rows = r.environments.map(env => `<tr>
-      <td><input type="radio" name="initial" value="${env.id}" ${env.id === r.suggested.initial ? 'checked' : ''}></td>
-      <td><input type="checkbox" name="adverse" value="${env.id}" ${env.id === r.suggested.adverse ? 'checked' : ''}></td>
-      <td title="${esc(env.id)}">${esc(describe(env))}</td>
+      <td><input type="radio" name="initial" value="${env.id}" ${env.id === r.suggested.initial ? 'checked' : ''} ${env.build_error ? 'disabled' : ''}></td>
+      <td><input type="checkbox" name="adverse" value="${env.id}" ${env.id === r.suggested.adverse ? 'checked' : ''} ${env.build_error ? 'disabled' : ''}></td>
+      <td title="${esc(env.id)}">${esc(describe(env))}${env.build_error ? `<div class="status bad">Won't build: ${esc(env.build_error)}</div>` : ''}</td>
       <td><div class="bar"><i style="width:${Math.round(env.extremeness * 100)}%"></i></div></td></tr>`).join('');
   box.innerHTML = `<ul class="issues"><li class="ok">Scene accepted: ${esc(r.scene)}</li>${warns}
       <li class="ok">Designer: ${esc(r.designer?.source || '')}${r.designer?.model ? ' (' + esc(r.designer.model) + ')' : ''}</li></ul>
     <table class="variants"><thead><tr><th>Initial</th><th>Adverse</th><th>Variation</th><th>Stress</th></tr></thead><tbody>${rows}</tbody></table>
     <div class="minimaps"><figure><figcaption>Initial</figcaption><svg id="mapInitial"></svg></figure><figure><figcaption>Adverse</figcaption><svg id="mapAdverse"></svg></figure></div>
     <details><summary>Ingest and designer logs</summary><pre class="log">${esc(r.ingest_log)}\n\n${esc(r.designer_log)}</pre></details>`;
+  const broken = r.environments.filter(e => e.build_error);
+  if (broken.length) box.querySelector('.issues').insertAdjacentHTML('beforeend',
+    `<li class="bad">${broken.length} of ${r.environments.length} scene(s) fail to build locally, so they can't run. First error: ${esc(broken[0].build_error)}</li>`);
   box.querySelectorAll('input').forEach(i => i.onchange = drawMaps);
   drawMaps();
   $('runBox').hidden = false;
@@ -508,7 +511,7 @@ async function miniMap(svg, specPath, basePath, height = 150) {
   const [sx, sy] = spec.desk.size, pts = [[-sx / 2, -sy / 2], [sx / 2, sy / 2], spec.bin.center];
   if (spec.robot_mount) pts.push(spec.robot_mount.position);
   if (spec.robot?.start) pts.push(spec.robot.start);
-  const pad = .25, xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const pad = .25 + (spec.robot?.start ? (MOBILE[spec.robot.type] || 35) / 100 : 0), xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const x0 = Math.min(...xs) - pad, x1 = Math.max(...xs) + pad, y0 = Math.min(...ys) - pad, y1 = Math.max(...ys) + pad;
   svg.setAttribute('viewBox', `${x0} ${-y1} ${x1 - x0} ${y1 - y0}`);
   svg.style.width = '100%'; svg.style.height = height + 'px';
@@ -551,12 +554,21 @@ function renderRunStatus() {
   $('runStatus').innerHTML = st.envs.map(env => {
     const last = env.log_tail.trim().split('\n').filter(Boolean).at(-1) || '';
     return `<div class="envrow"><div class="top"><b>${esc(env.title)}</b><span class="chip ${env.state}">${env.state} ${env.started ? clock(env.elapsed_s) : ''}</span></div>
-      <div class="last">${esc(last)}</div><details><summary>Log</summary><pre class="log">${esc(env.log_tail)}</pre></details></div>`;
+      <div class="last">${esc(env.state === 'failed' ? failure(env) : last)}</div><details><summary>Log</summary><pre class="log">${esc(env.log_tail)}</pre></details></div>`;
   }).join('');
   refreshSteps();
 }
 
 // ------------------------------------------------------------------ 6 results
+// Where a failed scenario stopped, from the pipeline log: before Antioch (build/push) or in the run itself.
+function failure(env) {
+  const lines = env.log_tail.trim().split('\n').filter(Boolean), last = lines.at(-1) || '';
+  const reached = /^eval\s/m.test(env.log_tail) ? 'Antioch ran but the pipeline failed afterwards'
+    : /^pushed\s/m.test(env.log_tail) ? 'The scene was uploaded but the Antioch run did not start'
+    : /^built\s/m.test(env.log_tail) ? 'The scene built locally but the upload to Antioch failed'
+    : 'Failed before reaching Antioch (building the scene)';
+  return env.state === 'interrupted' ? 'Interrupted: the web app stopped during this run.' : `${reached}: ${last}`;
+}
 function renderResults() {
   const box = $('results'), st = S.status;
   if (!st) { box.innerHTML = '<div class="nores">No run in this session yet. Pick an earlier run on the right.</div>'; return; }
@@ -576,7 +588,9 @@ function renderResults() {
         <p class="sub">${esc(env.env)} · ${env.state}${env.invocation_id ? ' · invocation ' + esc(env.invocation_id) : ''}</p></div>
         <svg class="map"></svg></div>
       <div class="media"></div><div class="verdicts">${verdicts}</div><svg class="plot"></svg><div class="downloads"></div>
-      ${env.state !== 'done' ? `<details open><summary>Log</summary><pre class="log">${esc(env.log_tail)}</pre></details>` : ''}`;
+      ${env.state !== 'done' ? `<p class="status bad">${esc(failure(env))}</p><details open><summary>Log</summary><pre class="log">${esc(env.log_tail)}</pre></details>` : ''}`;
+    card.querySelectorAll('pre.log').forEach(pre => requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; }));
+    if (!runs.length) card.querySelector('.plot').remove();
     miniMap(card.querySelector('.map'), env.spec, env.label === 'initial' ? null : st.envs.find(e => e.label === 'initial')?.spec, 92);
     const run = runs.find(r => r.video) || runs[0];
     const media = card.querySelector('.media');

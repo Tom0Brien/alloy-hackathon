@@ -92,6 +92,35 @@ def extremeness(row: dict, recipes: list[dict]) -> float:
     return 0.5
 
 
+BUILD_CHECK = """
+import json, sys
+from pipeline.build_scene import build_stage
+from pipeline.spec import load_spec
+out = {}
+for path in sys.argv[1:]:
+    try:
+        stage = build_stage(load_spec(path))
+        stage.GetRootLayer().ExportToString()
+        out[path] = None
+    except Exception as error:
+        out[path] = f"{type(error).__name__}: {error}"[-800:]
+print(json.dumps(out))
+"""
+
+
+def check_builds(specs: list[str]) -> dict[str, str | None]:
+    """For each spec (repo-relative path): None if it loads and its scene USD builds, as `pipeline all` does
+    before uploading, else why not. Runs in a child process: a USD crash must not take the web app down."""
+    if not specs:
+        return {}
+    done = run_py(["-c", BUILD_CHECK, *specs], timeout=300)
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        reason = "scene build crashed: " + (done.stderr.strip()[-600:] or f"exit code {done.returncode}")
+        return {spec: reason for spec in specs}
+
+
 # ---------------------------------------------------------------- prepare: save, validate, design adverse variations
 def prepare(body: dict) -> dict:
     name = slug(body.get("name", ""))
@@ -144,8 +173,12 @@ def prepare(body: dict) -> dict:
                      "changes": row.get("changes", []), "spec": rel(spec) if spec.exists() else None,
                      "extremeness": round(extremeness(row, recipes), 3),
                      "control": not row.get("changes")})
-    control = next((e for e in envs if e["control"]), None)
-    adverse = max((e for e in envs if not e["control"]), key=lambda e: e["extremeness"], default=None)
+    built = check_builds([e["spec"] for e in envs if e["spec"]])  # fail here, not after an Antioch upload
+    for env in envs:
+        env["build_error"] = built.get(env["spec"]) if env["spec"] else "no spec file"
+    ok = [e for e in envs if not e["build_error"]]
+    control = next((e for e in ok if e["control"]), None)
+    adverse = max((e for e in ok if not e["control"]), key=lambda e: e["extremeness"], default=None)
     out.update(designer_ok=True, batch_dir=rel(batch_dir), designer=batch.get("designer", {}),
                recipes=recipes, environments=envs, suggested={"initial": control and control["id"],
                                                               "adverse": adverse and adverse["id"]})
