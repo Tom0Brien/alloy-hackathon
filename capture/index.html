@@ -1,13 +1,13 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Capture a workspace</title>
+<title>Capture a tabletop</title>
 <style>
 *{box-sizing:border-box}body{font:16px/1.5 system-ui;color:#20302d;background:#f7f8f5;max-width:1050px;margin:auto;padding:24px}h1{margin-bottom:4px}fieldset{border:1px solid #a6b5af;margin:18px 0;padding:12px;display:flex;gap:14px;flex-wrap:wrap}label{display:grid;gap:3px}input,button{font:inherit;padding:6px}input[type=number]{width:110px}button{cursor:pointer}canvas,video{max-width:100%;height:auto}canvas{cursor:crosshair;display:block}#stage{margin:12px 0}#status{font-weight:600}button:disabled{cursor:default} [hidden]{display:none!important}
 </style>
-<h1>Capture a workspace</h1>
-<p>Choose a workspace photo or a walkaround video. Generate scene sends the selected views to OpenAI, estimates object positions and sizes, and downloads a USD file.</p>
+<h1>Capture a tabletop</h1>
+<p>Choose a photo or walkaround video of the tabletop. Generate scene sends the selected views to OpenAI and builds a USD scene of the surface and the objects on it.</p>
 <input id="file" type="file" accept="image/*,video/*" aria-label="Desk photo or video">
-<div id="clip" hidden><p>Hold objects still and move around the desk. Compare the walkaround with a single paused frame.</p><video id="video" controls playsinline></video><br><button id="freeze">Use only this frame</button> <button id="multi">Use walkaround views</button><div id="thumbnails" style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0"></div></div>
+<div id="clip" hidden><p>Keep the objects still. Include an overhead view for placement and an angled view for object heights.</p><video id="video" controls playsinline></video><br><button id="freeze">Use only this frame</button> <button id="multi">Use walkaround views</button><div id="thumbnails" style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0"></div></div>
 <fieldset><legend>Desk reference size (optional)</legend>
 <label>Width, left to right (cm)<input id="refWidth" type="number" min="0.01" step="any" placeholder="e.g. 120"></label>
 <label>Depth, front to back (cm)<input id="refDepth" type="number" min="0.01" step="any" placeholder="e.g. 60"></label>

@@ -66,6 +66,7 @@ function objectScene(objects, width, depth, desktopShape = 'box', attachments = 
 el('detect').onclick = async () => {
   const version = captureVersion;
   const status = el('aiStatus');
+  generatedScene = null;
   el('review').hidden = true;
   try {
     if (location.protocol === 'file:') throw Error('AI mode needs the local server. Run python3 capture/server.py from the repository and open http://127.0.0.1:8765.');

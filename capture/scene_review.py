@@ -8,10 +8,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-def surfaces(part):
+def surfaces(part, segments=32):
     w, d, h = (part[k] / 2 for k in ("width", "depth", "height"))
     if part["shape"] == "cylinder":
-        ring = [(w * math.cos(i * math.tau / 32), d * math.sin(i * math.tau / 32)) for i in range(32)]
+        ring = [(w * math.cos(i * math.tau / segments), d * math.sin(i * math.tau / segments)) for i in range(segments)]
     else:
         ring = [(-w, -d), (w, -d), (w, d), (-w, d)]
     tilt, yaw = map(math.radians, (part["tilt"], part["yaw"]))
@@ -24,11 +24,121 @@ def surfaces(part):
     return [bottom, top] + [[bottom[i-1], bottom[i], top[i], top[i-1]] for i in range(len(ring))]
 
 
-def render_scene(scene):
+DESKTOP_THICKNESS = 3  # cm, matching the USD writer
+
+
+def scene_parts(scene):
     width, depth = (scene[k] for k in ("desk_width_cm", "desk_depth_cm"))
     desk = dict(name="Desktop", shape=scene["desktop_shape"], width=width, depth=depth,
-                height=3, x=width/2, y=depth/2, z=-1.5, yaw=0, tilt=0)
-    parts = [desk, *scene["objects"]]
+                height=DESKTOP_THICKNESS, x=width/2, y=depth/2, z=-DESKTOP_THICKNESS/2, yaw=0, tilt=0)
+    return [desk, *scene["objects"]]
+
+
+# Centimetres. Permit numerical noise when two surfaces meet.
+CONTACT_TOLERANCE = 0.01
+
+
+def directions(vectors):
+    """Unique nonzero unit axes, treating opposite directions as equivalent."""
+    lengths = np.linalg.norm(vectors, axis=1)
+    unit = vectors[lengths > 1e-9] / lengths[lengths > 1e-9, None]
+    signs = np.sign(unit[np.arange(len(unit)), np.argmax(abs(unit), axis=1)])
+    return np.unique(np.round(unit * signs[:, None], 10), axis=0)
+
+
+def collision_hull(part):
+    # Tight inscribed prisms for elliptical cylinders. Use both end rings so
+    # tilted parts have exactly the same centres and rotations as the USD.
+    bottom, top = np.asarray(surfaces(part, segments=96)[:2])
+    vertices = np.concatenate([bottom, top])
+    rim = np.roll(bottom, -1, axis=0) - bottom
+    vertical = top[0] - bottom[0]
+    edges = directions(np.vstack([rim, vertical]))
+    normals = directions(np.vstack([vertical, np.cross(rim, vertical)]))
+    return vertices, edges, normals
+
+
+def hulls_overlap(first, second, tolerance):
+    verts, edges, normals = first
+    other, other_edges, other_normals = second
+    def separated(axes):
+        a, b = verts @ axes.T, other @ axes.T
+        return np.any((a.max(axis=0) <= b.min(axis=0) + tolerance) |
+                      (b.max(axis=0) <= a.min(axis=0) + tolerance))
+
+    if (np.any(verts.max(axis=0) <= other.min(axis=0) + tolerance) or
+            np.any(other.max(axis=0) <= verts.min(axis=0) + tolerance)):
+        return False
+    if separated(np.vstack([normals, other_normals])):
+        return False
+    cross = directions(np.cross(edges[:, None], other_edges).reshape(-1, 3))
+    return not len(cross) or not separated(cross)
+
+
+def separate_loose_items(scene, loose_names):
+    """Try nearby XY positions for loose items; leave large/ambiguous errors to review."""
+    objects = scene["objects"]
+    linked = {a[k] for a in scene["attachments"] for k in ("parent", "child")}
+    hulls = {o["name"]: collision_hull(o) for o in objects}
+    spans = np.array([scene["desk_width_cm"], scene["desk_depth_cm"]])
+    moves = {}
+    for obj in sorted(objects, key=lambda o: o["width"] * o["depth"]):
+        name = obj["name"]
+        if name not in loose_names or name in linked:
+            continue
+        verts, edges, normals = hulls[name]
+        others = [h for n, h in hulls.items() if n != name]
+        if not any(hulls_overlap(hulls[name], h, CONTACT_TOLERANCE) for h in others):
+            continue
+        # Never move by more than the object's narrower dimension or 10 cm.
+        limit = min(obj["width"], obj["depth"], 10)
+        for distance in np.arange(0.5, limit + 1e-9, 0.5):
+            for angle in np.arange(16) * math.tau / 16:
+                delta = distance * np.array([math.cos(angle), math.sin(angle), 0])
+                shifted = verts + delta
+                xy = 2 * shifted[:, :2] / spans - 1
+                outside = (xy**2).sum(axis=1) > 1 if scene["desktop_shape"] == "cylinder" else abs(xy).max(axis=1) > 1
+                if outside.any():
+                    continue
+                candidate = (shifted, edges, normals)
+                if any(hulls_overlap(candidate, h, CONTACT_TOLERANCE) for h in others):
+                    continue
+                obj["x"] += float(delta[0])
+                obj["y"] += float(delta[1])
+                hulls[name] = candidate
+                moves[name] = (obj["x"], obj["y"])
+                break
+            if name in moves:
+                break
+    return moves
+
+
+def geometry_checks(scene):
+    hulls = {}
+    intersections = []
+    for part in scene_parts(scene):
+        hull = collision_hull(part)
+        for name, other in hulls.items():
+            if hulls_overlap(hull, other, CONTACT_TOLERANCE):
+                intersections.append((name, part["name"]))
+        hulls[part["name"]] = hull
+
+    gaps = []
+    for link in scene.get("attachments", []):
+        child, parent = link["child"], link["parent"]
+        if child not in hulls or parent not in hulls:
+            gaps.append(f"Missing part in attachment {child} to {parent}")
+        elif not hulls_overlap(hulls[child], hulls[parent], -0.1):
+            gaps.append(f"{child} is attached to {parent} but their surfaces are apart")
+    return intersections, gaps
+
+
+def scene_intersections(scene):
+    return geometry_checks(scene)[0]
+
+
+def render_scene(scene):
+    parts = scene_parts(scene)
     palette = [(188, 178, 157)] + [tuple(int(255*v) for v in colorsys.hsv_to_rgb(
         (i * 0.618 + 0.55) % 1, 0.62, 0.86)) for i in range(len(parts)-1)]
     image = Image.new("RGB", (1080, 390 + 20 * math.ceil(len(parts)/3)), "white")

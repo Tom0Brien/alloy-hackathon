@@ -131,5 +131,6 @@ async function viewsWithLayout(sampling) {
     sampling.overhead = result.overhead;
   }
   // The first image sets the XY frame; retain the other views for height and occlusions.
-  return [sampling.layout,...sampling.chosen.filter(item => item.time !== sampling.layout.time)];
+  const views = [sampling.layout, ...sampling.chosen].filter(Boolean);
+  return views.filter((view, i) => views.findIndex(other => other.time === view.time) === i).slice(0, 6);
 }

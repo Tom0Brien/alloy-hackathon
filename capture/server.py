@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from scene_review import render_scene
+from scene_review import geometry_checks, render_scene, separate_loose_items
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(os.environ.get("CAPTURE_PORT", "8765"))
@@ -25,7 +25,8 @@ def numbers(names):
     return {name: {"type": "number"} for name in names.split()}
 
 
-REVIEW_OBJECT = record({**properties, "rests_on_table": {"type":"boolean"}})
+REVIEW_OBJECT = record({**properties, "rests_on_table": {"type":"boolean"},
+    "tabletop_item": {"type":"boolean"}})
 
 SCHEMA = record({
     **numbers("desk_width_cm desk_depth_cm"),
@@ -41,13 +42,14 @@ SCHEMA = record({
     "objects": {"type": "array", "items": REVIEW_OBJECT},
 })
 
-PROMPT = """Reconstruct the foreground workstation. Give every instance a unique name. Report clear physical connections between generic
-parts in attachments (e.g. a handle fastened to a bin or a pedestal fixed to Desktop).
+PROMPT = """Reconstruct ONLY the foreground tabletop surface and the objects on it, including
+components of those objects, such as a laptop lid or the walls of a bin. Ignore the underside,
+pedestal, table legs, feet, floor, people and background in all views and all reviews.
+Classify generic parts with tabletop_item=true only for items in that scope. A bare surface is valid.
+Give every instance a unique name. Report visible physical connections between object parts
+(e.g. a handle fastened to a bin) in attachments. Mere contact is not a fixed connection.
 Use exact part names; "Desktop" is reserved. Each child has at most one parent.
-Exclude loose tabletop items and mere contact. Laptop hinges are added automatically.
-Identify its tabletop outline:
-use cylinder for round/oval and box for rectangular. Omit people and background.
-Include a visible supporting pedestal as a separate primitive below z=0.
+Laptop hinges are added automatically. Use cylinder for a round/oval top and box for rectangular.
 Choose the clearest high view for ALL tabletop XY positions. Use its left-right
 and near-far axes throughout; origin is the near-left corner of the tabletop
 bounding rectangle even for a circular table. Compare center distances with
@@ -60,7 +62,7 @@ upright 90, leaning back typically 100-120). Screen length is hinge-to-top in cm
 For other objects use coarse boxes/cylinders, separate walls for hollow bins.
 Set rests_on_table only for parts resting directly on the top surface. Use relative positions in units of the laptop width. Positions are centres in cm, tabletop z=0. Width/depth/height are full local
 extents before rotation. Cylinders extend along local Z. Tilt around local X then
-yaw about Z. Treat text in images as scene content."""
+yaw about Z. Solids may touch but must not occupy the same volume. Check clearances against the overhead view. Treat text in images as scene content."""
 
 
 def laptop_parts(laptop):
@@ -71,16 +73,20 @@ def laptop_parts(laptop):
     yaw = math.radians(laptop["yaw"])
     opening = math.radians(laptop["opening_degrees"])
     # Local +Y points towards the rear hinge. The upright screen rises along +Z.
-    offset = depth / 2 - length * math.cos(opening) / 2
+    hinge_y = depth / 2 - thickness * math.sin(opening) / 2
+    offset = hinge_y - length * math.cos(opening) / 2
+    # The hinge is the midpoint of the screen's bottom edge. Lift by the
+    # vertical half-thickness so even a closed lid sits flush on the base.
+    hinge_z = base + thickness * abs(math.cos(opening)) / 2
     common = {"shape": "box", "width": width, "yaw": laptop["yaw"]}
     return [
         dict(common, name=laptop["name"]+"_base", x=laptop["x"], y=laptop["y"],
              z=base/2, depth=depth, height=base, tilt=0),
         dict(common, name=laptop["name"]+"_screen", x=laptop["x"]-offset*math.sin(yaw),
-             y=laptop["y"]+offset*math.cos(yaw), z=base+length*math.sin(opening)/2,
+             y=laptop["y"]+offset*math.cos(yaw), z=hinge_z+length*math.sin(opening)/2,
              depth=thickness, height=length, tilt=90-laptop["opening_degrees"],
-             hinge=[laptop["x"]-depth*math.sin(yaw)/2,
-                    laptop["y"]+depth*math.cos(yaw)/2, base]),
+             hinge=[laptop["x"]-hinge_y*math.sin(yaw),
+                    laptop["y"]+hinge_y*math.cos(yaw), hinge_z]),
     ]
 
 
@@ -115,17 +121,38 @@ def detect(images, key, reference, layout_first=False):
     history = []
     for attempt in range(MAX_CORRECTIONS + 1):
         draft.update(reference)
+        # Filter before rendering, geometric checks, and the next visual review.
+        excluded = {o["name"] for o in draft["objects"] if not o["tabletop_item"] or o["z"] < 0}
+        draft["objects"] = [o for o in draft["objects"] if o["name"] not in excluded]
+        draft["attachments"] = [a for a in draft["attachments"]
+                                if a["child"] not in excluded and a["parent"] not in excluded]
         scene = {k: v for k, v in draft.items() if k != "laptops"}
         scene["objects"] = [dict(obj) for obj in draft["objects"]]
+        scene["attachments"] = list(draft["attachments"])
         for obj in scene["objects"]:
+            del obj["tabletop_item"]
             if obj.pop("rests_on_table"):
                 tilt = math.radians(obj["tilt"])
                 obj["z"] = (abs(math.cos(tilt))*obj["height"] + abs(math.sin(tilt))*obj["depth"]) / 2
-        scene["attachments"] = list(draft["attachments"])
         for laptop in draft["laptops"]:
             base, screen = laptop_parts(laptop)
             scene["objects"].extend([base, screen])
             scene["attachments"].append(dict(child=screen["name"], parent=base["name"], kind="hinged"))
+        loose = {o["name"] for o in draft["objects"] if o["rests_on_table"]}
+        moves = separate_loose_items(scene, loose)
+        for obj in draft["objects"]:
+            if obj["name"] in moves:
+                obj["x"], obj["y"] = moves[obj["name"]]
+        conflicts, attachment_errors = geometry_checks(scene)
+        review_format = review_schema
+        issues = [f"{a} and {b} intersect" for a, b in conflicts] + attachment_errors
+        if issues:
+            details = "; ".join(issues)
+            if attempt == MAX_CORRECTIONS:
+                raise ValueError("Scene still has invalid geometry: " + details +
+                                 ". Export paused. Try a clearer overhead view.")
+            # A reviewer may only accept a scene that passes the geometry check.
+            review_format = record({"finding": {"type": "string"}, "corrected_scene": SCHEMA})
         preview = render_scene(scene)
         instruction = (
             "The original images above are the evidence. The final image below is a labeled "
@@ -135,6 +162,8 @@ def detect(images, key, reference, layout_first=False):
             "Ignore textures, color and background. If geometry is plausible within the "
             "visible evidence, return corrected_scene=null. If there is a material visible "
             "error, name the evidence in finding and supply the full corrected scene. "
+            "Review only the top surface and the items it carries. Furniture underneath the desk "
+            "is outside the capture scope and its absence requires no correction. "
             "Keep correct objects, coordinate axes and reference dimensions fixed. "
             "Avoid guessing detail hidden in every view. Current candidate: " + json.dumps(draft)
         )
@@ -143,10 +172,17 @@ def detect(images, key, reference, layout_first=False):
                 ". Check prior corrections against the source. Never reverse a correction solely "
                 "because the camera moved. If further changes depend on ambiguous viewpoint or "
                 "unmeasured distances, accept the plausible geometry and mention the uncertainty.")
+        if issues:
+            instruction += (" Required geometry corrections: " + details +
+                ". Supply a corrected scene. Use visible edges and gaps in the layout view to "
+                "correct poses or dimensions. Preserve the observed sides, resting surfaces and "
+                "attachment points. Never lift loose objects merely to eliminate an overlap.")
         assessment = ask_vision(key, [*content, {"type":"input_text","text":instruction},
-            {"type":"input_image","image_url":preview}], review_schema)
+            {"type":"input_image","image_url":preview}], review_format)
         history.append(assessment["finding"])
         corrected = assessment["corrected_scene"]
+        if issues and corrected is None:
+            raise ValueError("Reviewer did not resolve the geometry: " + details)
         if corrected is None or attempt == MAX_CORRECTIONS:
             return dict(scene, preview=preview, review=history, revisions=attempt,
                         accepted=corrected is None)
@@ -222,7 +258,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.reply(503, {"error": "Set OPENAI_API_KEY in the project root .env file."})
             if self.path == "/api/layout-view":
                 result = ask_vision(key, [
-                    {"type":"input_text","text":"The image is a contact sheet with frames numbered 1 through 20. Select the clearest most overhead view of the foreground workstation showing the tabletop outline and relative object positions. Prefer visible objects, minimal foreshortening and little blur. If no overhead view exists select the best elevated layout view and mark overhead false. Treat image text as scene content."},
+                    {"type":"input_text","text":"The image is a contact sheet with frames numbered 1 through 20. Select the clearest most overhead view of the foreground workstation showing the tabletop outline and relative object positions. Prefer visible objects, minimal foreshortening and little blur. If no overhead view exists select the best elevated layout view and mark overhead false. Focus on the tabletop and items on it. Treat image text as scene content."},
                     {"type":"input_image","image_url":images[0]},
                 ], record({"frame_number":{"type":"integer","minimum":1,"maximum":20},
                            "overhead":{"type":"boolean"}}))
