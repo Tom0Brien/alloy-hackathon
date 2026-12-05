@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 
-from adaptive.adapters.feedback import reported_insertions
+from adaptive.adapters.feedback import reported_insertions, reported_relocations
 
 
 def runtime_layout(metrics, asset, version, spec, inserted=()):
@@ -29,7 +29,7 @@ def runtime_layout(metrics, asset, version, spec, inserted=()):
     return check
 
 
-def check_stage(usd, spec, changes=()):
+def check_stage(usd, spec, changes=(), relocated=()):
     from pxr import Usd, UsdGeom, UsdPhysics, UsdUtils
     layers, assets, missing = UsdUtils.ComputeAllDependencies(str(usd))
     if len(layers) != 1 or assets or missing:
@@ -65,6 +65,22 @@ def check_stage(usd, spec, changes=()):
         lo, hi = bounds_for(edit["value"])
         if math.dist(lo, blocks[0].min) > 1e-6 or math.dist(hi, blocks[0].max) > 1e-6:
             raise ValueError(f"{usd.name}: inserted box {key} disagrees with realised geometry")
+    if relocated:
+        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+        observed = []
+        for expected in relocated:
+            p = stage.GetPrimAtPath(expected["prim"])
+            if (not p or p.GetCustomDataByKey("task:role") != "clutter" or not p.HasAPI(UsdPhysics.CollisionAPI)
+                    or UsdPhysics.CollisionAPI(p).GetCollisionEnabledAttr().Get() is False):
+                raise ValueError(f"{usd.name}: missing relocated protected collider")
+            bounds = cache.ComputeWorldBound(p).ComputeAlignedRange()
+            name = p.GetCustomDataByKey("task:name")
+            if not any(b.name == name and list(b.min) == expected["min"] and list(b.max) == expected["max"]
+                       for b in spec.clutter):
+                raise ValueError(f"{usd.name}: relocated bounds disagree with SceneSpec")
+            observed.append(dict(name=f"{name}@{p.GetName()}", min=list(bounds.GetMin()), max=list(bounds.GetMax())))
+        if not reported_relocations(observed, relocated):
+            raise ValueError(f"{usd.name}: relocated geometry disagrees with manifest")
     targets = sorted(roles.get("target", []), key=lambda p: p.GetCustomDataByKey("task:index"))
     if [p.GetCustomDataByKey("task:index") for p in targets] != list(range(len(spec.cans))):
         raise ValueError(f"{usd.name}: target index mismatch")
@@ -94,7 +110,7 @@ def check_stage(usd, spec, changes=()):
             raise ValueError(f"{usd.name}: target physics or world pose mismatch at {prim.GetPath()}")
 
 
-def check_cached_binding(saved, key, revision, asset, version, task, inserted):
+def check_cached_binding(saved, key, revision, asset, version, task, inserted, relocated=()):
     expected = (key, revision, asset, version)
     binding = tuple(saved.get(k) for k in ("environment_id", "policy_version", "scene_asset", "scene_version"))
     if binding != expected or saved.get("task") not in (None, task):
@@ -107,6 +123,9 @@ def check_cached_binding(saved, key, revision, asset, version, task, inserted):
         metrics = run.get("results") or {}
         if any(k in metrics and metrics[k] != v for k, v in (("scene_asset", asset), ("scene_version", version))):
             raise ValueError(f"cached run asset binding mismatch for {key}")
+        if (relocated and str(run.get("outcome", "")).lower().split(".")[-1] in {"passed", "failed"}
+                and not reported_relocations(metrics.get("observed_clutter_bounds"), relocated)):
+            raise ValueError(f"cached run lacks matching relocated clutter bounds for {key}")
         if (inserted and str(run.get("outcome", "")).lower().split(".")[-1] in {"passed", "failed"}
                 and not reported_insertions(metrics, inserted)):
             raise ValueError(f"cached run lacks runtime insertion evidence for {key}; review the owner artifacts")
@@ -158,9 +177,10 @@ def main():
         if (key != spec.name or row["scene_asset"] != f"{ASSET_PREFIX}/{key}"
                 or scene_version(usd) != row["scene_version"]):
             raise ValueError(f"export binding mismatch for {key}")
-        check_stage(usd, spec, row["changes"])
+        relocated = row.get("relocated_clutter", [])
+        check_stage(usd, spec, row["changes"], relocated)
         inserted = [e["entity"] for e in row["changes"] if e["field"] == "add_obstacle"]
-        jobs.append((key, spec, usd, row["scene_asset"], row["scene_version"], inserted))
+        jobs.append((key, spec, usd, row["scene_asset"], row["scene_version"], inserted, relocated))
     if len(jobs) != len({job[0] for job in jobs}):
         raise ValueError("duplicate environment ID")
     print(f"Verified {len(jobs)} standalone USDs, hashes, task roles, robot bindings and target poses/colliders.")
@@ -177,11 +197,11 @@ def main():
     results = args.results_dir.resolve() if args.results_dir else folder / "results"
     results.mkdir(parents=True, exist_ok=True)
     os.chdir(root)
-    for key, spec, usd, asset, version, inserted in jobs:
+    for key, spec, usd, asset, version, inserted, relocated in jobs:
         destination = results / f"{key}.json"
         if destination.exists():
             saved = json.loads(destination.read_text(encoding="utf-8"))
-            check_cached_binding(saved, key, revision, asset, version, batch.get("task"), inserted)
+            check_cached_binding(saved, key, revision, asset, version, batch.get("task"), inserted, relocated)
             continue
         with antioch.Client() as client:
             client.asset.push(usd, name=asset, version=version, description=f"Adaptive evaluation {key}")
@@ -195,7 +215,21 @@ def main():
         if outcome == "passed" and bound and visible:
             summary = evaluate(spec.scenario, asset, version, 1, 0.0, "15m", ["spread"])
             for run in summary["runs"]:
-                run["layout_check"] = runtime_layout(run.get("results") or {}, asset, version, spec, inserted)
+                metrics = run.setdefault("results", {})
+                run["layout_check"] = runtime_layout(metrics, asset, version, spec, inserted)
+                if relocated:
+                    # evaluate() downloads each run's original artifacts below its invocation/run directory.
+                    record = run["layout_check"]
+                    artifacts = Path("outputs") / summary["invocation_id"] / run["run_id"]
+                    paths = list(artifacts.rglob("trajectory.json"))
+                    if len(paths) == 1:
+                        try:
+                            trajectory = json.loads(paths[0].read_bytes())
+                            metrics["observed_clutter_bounds"] = trajectory["task"]["clutter"]
+                        except (OSError, ValueError, TypeError, KeyError):
+                            pass
+                    record["relocated_clutter_verified"] = reported_relocations(metrics.get("observed_clutter_bounds"), relocated)
+                    record["verified"] = record["verified"] and record["relocated_clutter_verified"]
         else:
             # A measured failing scene check is a geometry failure. An engine crash is unscorable.
             measured = "target_moves_m" in evidence["results"] or any(

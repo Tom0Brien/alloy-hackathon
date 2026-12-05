@@ -6,7 +6,7 @@ import re
 import urllib.error
 import urllib.request
 
-from adaptive.core import adapt_recipes, check_recipe, measure
+from adaptive.core import adapt_recipes, check_recipe, measure, realise
 
 
 def factor_recipes(scene):
@@ -60,7 +60,9 @@ def openai_plan(payload):
                  "rationale}. Use only supplied factors and subranges of their bounds. Parameter values are "
                  "metre offsets for translate and separation, or multipliers for scale_property. A separation "
                  "factor automatically changes the named pair's planar centre distance along their original line. "
-                 "Negative values bring them closer. Consider it when the task depends on clearance or approach. "
+                 "Negative values bring them closer. Its gains identify the entities moved. A single-endpoint "
+                 "edit can hold the other endpoint stationary. Protected task roles govern contact during execution; "
+                 "pre-episode layout edits require a listed capability. Use the supplied sampled intervals when available. "
                  "Footprint gaps are horizontal box approximations. Preserve exploration. Findings "
                  "are associations. Rank distinct executable interventions from experiment.eligible_factors when supplied. "
                  "Identify the measurable feature each proposed mechanism would affect. Use parameter if the "
@@ -97,6 +99,31 @@ def openai_plan(payload):
     return parsed["recipes"], receipt
 
 
+def executable_proposal(scene, item, payload, experiment):
+    recipe = {k: item[k] for k in ("factor", "range", "rationale")}
+    cap = check_recipe(scene, recipe)
+    if experiment and experiment.get("operation_scope") == "enrichment" and recipe["factor"] not in experiment["eligible_factors"]:
+        raise ValueError("outside the requested enrichment experiment")
+    feature = item.get("hypothesis_feature")
+    if feature is None:
+        return recipe
+    recipe["hypothesis_feature"] = feature
+    if feature == "parameter":
+        return recipe
+    if cap["op"] == "add_obstacle":
+        if feature != "enrichment/reference_gap_m":
+            raise ValueError("Insertion cannot change this existing measurement.")
+        return recipe
+    if feature not in payload["baseline_features"]:
+        raise ValueError("unavailable hypothesis measurement")
+    if cap.get("op") in {"separation", "translate"}:
+        lo, hi = recipe["range"]
+        values = [measure(realise(scene, recipe["factor"], v)[0])[feature] for v in (lo, (lo+hi)/2, hi)]
+        if max(values) - min(values) < 1e-10:
+            raise ValueError("The proposed movement leaves the nominated measurement unchanged at the sampled values.")
+    return recipe
+
+
 def propose_variations(scene, findings=None, previous=None, *, offline=False, require_openai=False,
                        max_factors=None, request=openai_plan, experiment=None, hypotheses=None):
     findings = findings or {}
@@ -121,23 +148,17 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
             suggestions, receipt = response if isinstance(response, tuple) else (response, {})
             selected = {}
             for rank, item in enumerate(suggestions, start=1):
-                recipe = {k: item[k] for k in ("factor", "range", "rationale")}
-                check_recipe(scene, recipe)
-                if experiment and experiment.get("operation_scope") == "enrichment" and recipe["factor"] not in experiment["eligible_factors"]:
-                    raise ValueError("model selected a factor outside the requested enrichment experiment")
-                if "hypothesis_feature" in item:
-                    feature = item["hypothesis_feature"]
-                    inserting = scene.capabilities[recipe["factor"]]["op"] == "add_obstacle"
-                    is_insertion_gap = inserting and feature == "enrichment/reference_gap_m"
-                    if inserting and feature != "parameter" and not is_insertion_gap:
-                        rejected.append(dict(rank=rank, factor=recipe["factor"], hypothesis_feature=feature,
-                                             reason="Insertion cannot change this existing measurement."))
-                        continue
-                    if feature != "parameter" and feature not in payload["baseline_features"] and not is_insertion_gap:
-                        raise ValueError("unavailable hypothesis measurement")
-                    recipe["hypothesis_feature"] = feature
-                if recipe["factor"] in selected:
-                    raise ValueError("duplicate factor")
+                try:
+                    recipe = executable_proposal(scene, item, payload, experiment)
+                    if recipe["factor"] in selected:
+                        raise ValueError("duplicate factor")
+                except (KeyError, TypeError, ValueError) as exc:
+                    fields = item if isinstance(item, dict) else {}
+                    rejected.append(dict(rank=rank, factor=fields.get("factor"), hypothesis_feature=fields.get("hypothesis_feature"),
+                                         reason=str(exc)))
+                    continue
+                if experiment:
+                    recipe["proposal_rank"] = rank
                 selected[recipe["factor"]] = recipe
             if not selected:
                 raise ValueError("no valid model proposal")
@@ -153,7 +174,8 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             reason = f"model unavailable or invalid response ({type(exc).__name__}, {getattr(exc, 'code', '')})"
     if require_openai and source != "OpenAI":
-        detail = f"; rejected {len(rejected)} insertion proposal(s) with unchanged measurements" if rejected else ""
+        kind = "insertion proposal(s)" if experiment and experiment.get("operation_scope") == "enrichment" else "proposal(s)"
+        detail = f"; rejected {len(rejected)} {kind}: {rejected[0]['reason']}" if rejected else ""
         raise ValueError(f"OpenAI design required: {reason}{detail}")
     if max_factors is not None:
         if max_factors < 1:

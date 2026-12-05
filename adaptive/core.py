@@ -98,7 +98,40 @@ def measure(entities):
                 (s - w) / 2 - abs(a - b) for s, w, a, b in
                 zip(support["size"], entity["size"], support["xy"], entity["xy"], strict=True)
             )
+        if (support and support.get("shape") == "cylinder" and entity.get("footprint") in {"disk", "registered_aabb"}
+                and support.get("size") and entity.get("size") and support.get("xy") is not None
+                and math.isclose(*support["size"], rel_tol=1e-9)):
+            dx, dy = (abs(x-y) for x,y in zip(entity["xy"], support["xy"], strict=True))
+            width, depth = entity["size"]
+            outer_radius = (math.hypot(dx, dy) + width/2 if entity["footprint"] == "disk"
+                            else math.hypot(dx + width/2, dy + depth/2))
+            features[f"edge/{key}"] = support["size"][0]/2 - outer_radius
     return features
+
+
+def sampled_interval(bounds, check, *, neutral=None):
+    """Find a contiguous run of admissible samples. Final per-environment QA still applies."""
+    lo, hi = bounds
+    points = {lo, hi, *(lo + (hi-lo)*i/8 for i in range(1, 8))}
+    if neutral is not None and lo <= neutral <= hi:
+        points.add(neutral)
+    runs, valid, errors = [], [], Counter()
+    for value in sorted(points):
+        try:
+            check(value)
+        except ValueError as exc:
+            errors[str(exc)] += 1
+            if valid:
+                runs.append(valid)
+                valid = []
+        else:
+            valid.append(value)
+    if valid:
+        runs.append(valid)
+    intervals = [[r[0], r[-1]] for r in runs if len(r) >= 2]
+    selected = max(intervals, key=lambda pair: pair[1]-pair[0], default=None)
+    return selected, dict(requested=[lo, hi], tested=len(points), sampled_intervals=intervals,
+                          rejected=dict(errors))
 
 
 def initial_slots(scene, recipes, count):

@@ -153,6 +153,25 @@ def reported_insertions(metrics, names):
     return not names or (isinstance(labels, list) and all(f"{k}@{k}" in labels for k in names))
 
 
+def reported_relocations(records, expected):
+    """The compact controller records these registered-world AABBs in trajectory.json.task.clutter."""
+    if not expected:
+        return True
+    if not isinstance(records, list):
+        return False
+    for box in expected:
+        matches = [item for item in records if isinstance(item, dict) and item.get("name") == box["name"]]
+        if len(matches) != 1:
+            return False
+        for face in ("min", "max"):
+            actual = matches[0].get(face)
+            if (not isinstance(actual, list) or len(actual) != 3
+                    or any(type(x) not in (int, float) or not math.isfinite(x) or abs(x-y) > 0.000051
+                           for x, y in zip(actual, box[face], strict=True))):
+                return False
+    return True
+
+
 def join_team_results(batch, rows):
     """Resolve only unambiguous published asset versions. Several controls may share one asset."""
     by_asset = {}
@@ -187,6 +206,10 @@ def join_team_results(batch, rows):
             if (row.get("source") == "Antioch fixed-policy run" and row.get("status") == "completed"
                     and not reported_insertions(row.get("metrics") or {}, inserted)):
                 row.update(status="unmatched_layout", success=None, binding_issue="missing runtime inserted clutter")
+            if (row.get("source") == "Antioch fixed-policy run" and row.get("status") == "completed"
+                    and not reported_relocations((row.get("metrics") or {}).get("observed_clutter_bounds"),
+                                                 env.get("relocated_clutter", []))):
+                row.update(status="unmatched_layout", success=None, binding_issue="missing or mismatched runtime relocated clutter bounds")
             if batch.get("task") and row.get("task") not in (None, batch["task"]):
                 raise ValueError("result task differs from manifest")
             row["task"] = batch.get("task") or row.get("task")

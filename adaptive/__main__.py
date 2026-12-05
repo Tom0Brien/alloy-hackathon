@@ -179,7 +179,7 @@ def main():
         else:
             proposals, design = [], dict(source="no executable variation", reason=experiment["limitations"])
         reconsider(ledger, adapter.scene.capabilities)
-        recipes = allocate(adapter.scene, experiment, proposals, ledger)
+        recipes = allocate(adapter.scene, experiment, proposals, ledger, validate=adapter.validate)
         register(ledger, recipes)
 
     start = perf_counter()

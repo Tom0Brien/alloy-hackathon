@@ -3,7 +3,7 @@
 from collections import Counter
 from copy import deepcopy
 
-from adaptive.core import check_recipe, measure, realise
+from adaptive.core import check_recipe, measure, realise, sampled_interval
 from adaptive.evidence import SCORED
 
 
@@ -93,6 +93,9 @@ def recommend(scene, ledger, count, max_factors=None):
         add_direction(basis, scene.capabilities[factor])
         baseline = measure(scene.entities)
         alternatives = []
+        endpoint_contrasts = {}
+        subject = scene.capabilities[factor]
+        original_movers = set(subject.get("gains", {subject["entity"]: None}))
         for key in factors:
             cap = scene.capabilities[key]
             if not add_direction(list(basis), cap):
@@ -105,6 +108,17 @@ def recommend(scene, ledger, count, max_factors=None):
                 projected = measure(realise(scene, key, endpoint)[0])
                 if any(abs(projected.get(f, 0) - baseline.get(f, 0)) > 1e-9 for f in e["competing_features"]):
                     alternatives.append(key)
+                    # A single-endpoint probe can preserve the original mover and its other relationships.
+                    same_relationship = (cap.get("pair") == subject["pair"] if subject["op"] == "separation"
+                                         else any(f.split("/")[1:] == cap.get("pair")
+                                                  for f in e["competing_features"] if f.startswith(("distance/", "footprint_gap/"))))
+                    if (cap["op"] == "separation" and same_relationship
+                            and original_movers.intersection(cap["pair"]) and set(cap["gains"]).isdisjoint(original_movers)):
+                        measured = {f for f in e["competing_features"] if f in baseline and f in projected}
+                        varied = {f for f in measured if abs(projected[f] - baseline[f]) > 1e-9}
+                        if varied and measured - varied:
+                            endpoint_contrasts[key] = dict(moving=sorted(cap["gains"]), fixed=sorted(original_movers),
+                                varies=sorted(varied), holds=sorted(measured-varied))
                     break
         used_probes = {k for h in history if h.get("purpose") == "discriminate"
                        and h.get("subject") == factor for k in h["factors"]}
@@ -114,6 +128,10 @@ def recommend(scene, ledger, count, max_factors=None):
             add_direction(basis_for_probe, scene.capabilities[previous])
             probe_bases.append(basis_for_probe)
         alternatives = [k for k in alternatives if all(add_direction(list(b), scene.capabilities[k]) for b in probe_bases)]
+        preferred = [k for k in alternatives if k in endpoint_contrasts]
+        if preferred:
+            plan["endpoint_contrasts"] = {k: endpoint_contrasts[k] for k in preferred}
+            # Other independent directions remain available if the physical contrast cannot be realised.
         if not alternatives and (used_probes or any(not entries.get(k, {}).get("conditions")
                                                     and k != factor and add_direction(list(basis), scene.capabilities[k])
                                                     for k in factors)):
@@ -217,15 +235,19 @@ def enrichment_scope(scene, plan, ledger):
     plan["eligible_factors"] = observed_regions or eligible
 
 
-def allocate(scene, plan, suggestions, ledger):
+def allocate(scene, plan, suggestions, ledger, *, validate=None):
     by_key = {r["factor"]: r for r in suggestions}
     eligible = plan["eligible_factors"]
     # The model ranks plausible interventions. Its response cannot override evidence gates or QA.
+    ranks = {key: recipe.get("proposal_rank", i) for i, (key, recipe) in enumerate(by_key.items(), 1)}
     keys = [k for k in by_key if k in eligible] + [k for k in eligible if k not in by_key]
+    if plan.get("endpoint_contrasts"):
+        keys.sort(key=lambda k: k not in plan["endpoint_contrasts"])
     chosen, basis = [], []
     for key in keys:
         cap = scene.capabilities[key]
-        if not add_direction(basis, cap):
+        candidate_basis = list(basis)
+        if not add_direction(candidate_basis, cap):
             continue
         r = deepcopy(by_key.get(key) or dict(factor=key, range=list(cap["range"]),
                                              rationale=plan["rationale"], selection="planner"))
@@ -252,6 +274,19 @@ def allocate(scene, plan, suggestions, ledger):
                 _, a, b = max((b-a, a, b) for a, b in zip(points, points[1:]))
                 r["range"] = [a, b]
         check_recipe(scene, r)
+        if validate and (cap["op"] == "add_obstacle" or "layout_grant" in cap):
+            def check(value):
+                _, edits = realise(scene, key, value)
+                validate(edits)
+            neutral = None if cap["op"] == "add_obstacle" else 0
+            interval, audit = sampled_interval(r["range"], check, neutral=neutral)
+            audit.update(factor=key, selection="proposal" if key in by_key else "planner",
+                         proposal_rank=ranks.get(key))
+            plan.setdefault("geometry_checks", []).append(audit)
+            if interval is None:
+                continue
+            r["range"] = interval
+        basis = candidate_basis
         r.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property", "gains", "pair"}})
         if "hypothesis_feature" not in r:
             feature = "parameter"
@@ -262,6 +297,12 @@ def allocate(scene, plan, suggestions, ledger):
             elif cap["op"] == "add_obstacle":
                 feature = "enrichment/reference_gap_m"
             r["hypothesis_feature"] = feature
+        if key in plan.get("endpoint_contrasts", {}):
+            contrast = plan["endpoint_contrasts"][key]
+            r["rationale"] = ("Change the same pair separation by moving " + ", ".join(contrast["moving"])
+                              + " while keeping " + ", ".join(contrast["fixed"]) + " stationary. "
+                              + "Inspect the measured competing features in the realised scenes.")
+            plan["rationale"] = r["rationale"]
         if cap["op"] == "add_obstacle":
             r.update(support=cap["support"], asset=cap["asset"], count=cap["count"], region=cap["region"],
                      purpose=plan["purpose"], placement_evidence=placement_evidence(cap, ledger))
@@ -271,6 +312,9 @@ def allocate(scene, plan, suggestions, ledger):
         chosen.append(r)
         if len(chosen) >= plan["maximum_factors"]:
             break
+    if not chosen and plan.get("geometry_checks"):
+        plan["limitations"].append("No proposed interval supplied two adjacent physically admissible samples; no variation scheduled.")
+        plan["nominal_only"] = not ({"environment_infeasible", "invalid_environment"} & plan.get("baseline_outcomes", {}).keys())
     plan["hypotheses"] = [r["factor"] for r in chosen]
     if plan["purpose"] == "discriminate":
         plan["requested_contrast"] = dict(vary_one_of=plan["competing_features"],
