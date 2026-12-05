@@ -26,6 +26,8 @@ With `OPENAI_API_KEY` set, omit `--offline` to invoke the OpenAI API once before
 
 ## Teammate handoff
 
+The [conceptual audit](CONCEPTUAL_AUDIT.md) records the live cooling result, initial coverage change and supported spatial relations.
+
 For the current reconstruction-to-Antioch experiment, see the [eight-layout pilot commands](PILOT.md). They cover strict live OpenAI discovery, local preflight, owner dispatch, result intake and the equal-budget comparison.
 
 | Source | Input and output |

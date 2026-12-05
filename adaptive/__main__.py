@@ -89,7 +89,8 @@ def main():
         recipes, design = propose_variations(adapter.scene, findings, previous, offline=args.offline,
                                              require_openai=args.require_openai, max_factors=args.max_factors)
     start = perf_counter()
-    batch = generate_batch(adapter.scene, recipes, args.seed, args.count, adapter.validate)
+    batch = generate_batch(adapter.scene, recipes, args.seed, args.count, adapter.validate,
+                           initial=not (args.previous or args.reuse_design))
     seconds = perf_counter() - start
     batch["generation"] = dict(valid=args.count, geometry_rejected=sum(batch["rejections"].values()),
                                valid_fraction=args.count / (args.count + sum(batch["rejections"].values())),

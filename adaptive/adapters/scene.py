@@ -9,6 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from adaptive.core import Scene, digest, number
+from adaptive.spatial import separation_factors
 
 
 def team_reader(path):
@@ -76,6 +77,7 @@ class SceneAdapter:
         objective = task or raw.get("task") or raw.get("description", "")
         self.scene = Scene(digest([raw, objective, entities, allowed]), objective, entities, allowed,
                            raw.get("relationships", []), raw.get("context", {}))
+        self.scene.capabilities.update(separation_factors(entities, allowed))
 
     def capability_issue(self, cap, entities):
         if not isinstance(cap, dict) or cap.get("constraints"):

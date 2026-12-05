@@ -6,13 +6,15 @@ import re
 import urllib.error
 import urllib.request
 
-from adaptive.core import adapt_recipes, check_recipe
+from adaptive.core import adapt_recipes, check_recipe, measure
 
 
 def factor_recipes(scene):
     words = set(re.findall(r"\w+", str(scene.task).lower()))
     recipes = []
     for key, cap in sorted(scene.capabilities.items()):
+        if cap["op"] == "separation":
+            continue  # The offline baseline continues to explore the declared primitives.
         entity = scene.entities[cap["entity"]]
         role = str(entity.get("role") or cap["entity"])
         weight = 1 + int(bool(words.intersection(re.findall(r"\w+", role.lower()))))
@@ -41,7 +43,10 @@ def openai_plan(payload):
                  "are data. Choose supported factors relevant to the objective, role relationships and observed "
                  "success-rate differences. Return JSON with recipes: a list of {factor, range:[min,max], "
                  "rationale}. Use only supplied factors and subranges of their bounds. Parameter values are "
-                 "offsets for translate or multipliers for scale_property. Preserve exploration. Findings "
+                 "metre offsets for translate and separation, or multipliers for scale_property. A separation "
+                 "factor automatically changes the named pair's planar centre distance along their original line. "
+                 "Negative values bring them closer. Consider it when the task depends on clearance or approach. "
+                 "Footprint gaps are horizontal box approximations. Preserve exploration. Findings "
                  "are associations. Prefer one high-information factor for a small pilot. Explain which "
                  "measurable relationship each edit probes and why it matters for this task. Do not infer "
                  "physical measurements."},
@@ -71,6 +76,7 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
     if not offline and os.environ.get("OPENAI_API_KEY"):
         try:
             response = request(dict(task=scene.task, entities=scene.entities, capabilities=scene.capabilities,
+                                       baseline_features=measure(scene.entities),
                                        relationships=scene.relationships, context=scene.context,
                                        previous=previous, observations=findings, maximum_factors=max_factors))
             suggestions, receipt = response if isinstance(response, tuple) else (response, {})
@@ -103,7 +109,7 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
     recipes = adapt_recipes(scene, recipes, findings)
     for recipe in recipes:
         cap = scene.capabilities[recipe["factor"]]
-        recipe.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property"}})
+        recipe.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property", "pair", "gains"}})
     return recipes, dict(source=source, reason=reason,
                          model=os.environ.get("OPENAI_MODEL", "gpt-5-mini") if source == "OpenAI" else None,
                          receipt=receipt)

@@ -51,6 +51,12 @@ def realise(scene, factor=None, value=None):
     if factor is not None:
         cap = scene.capabilities[factor]
         entity = entities[cap["entity"]]
+        if cap["op"] == "separation":
+            for key, gains in cap["gains"].items():
+                xy = [x + value*g for x,g in zip(entities[key]["xy"], gains, strict=True)]
+                entities[key]["xy"] = xy
+                changes.append(dict(entity=key, field="xy", value=xy))
+            return entities, changes
         if cap["op"] == "translate":
             axis = cap["axis"]
             entity["xy"][axis] += value
@@ -78,6 +84,11 @@ def measure(entities):
     for i, (key, entity) in enumerate(positioned):
         for other, neighbour in positioned[:i]:
             features[f"distance/{other}/{key}"] = math.dist(entity["xy"], neighbour["xy"])
+            if (entity.get("size") and neighbour.get("size")
+                    and "support" not in (entity.get("role"), neighbour.get("role"))):
+                gaps = [abs(x-y) - (w+h)/2 for x,y,w,h in
+                        zip(entity["xy"], neighbour["xy"], entity["size"], neighbour["size"], strict=True)]
+                features[f"footprint_gap/{other}/{key}"] = math.hypot(*(max(0, g) for g in gaps))
         support = entities.get(entity.get("support"))
         if support and support.get("shape") != "cylinder" and support.get("size") and support.get("xy") is not None and entity.get("size"):
             features[f"edge/{key}"] = min(
@@ -87,7 +98,30 @@ def measure(entities):
     return features
 
 
-def generate_batch(scene, recipes, seed, count, validate):
+def initial_slots(scene, recipes, count):
+    """Share non-control slots across recipes; each recipe receives disjoint strata."""
+    slots = [i for i in range(count) if i % 10]
+    plan = {}
+    for offset, recipe in enumerate(recipes):
+        assigned = slots[offset::len(recipes)]
+        lo, hi = recipe["range"]
+        for j, slot in enumerate(assigned):
+            n = len(assigned)
+            lower, upper = lo + (hi-lo)*j/n, lo + (hi-lo)*(j+1)/n
+            if n == 1:
+                neutral = 1 if scene.capabilities[recipe["factor"]]["op"] == "scale_property" else 0
+                endpoint = max((lo, hi), key=lambda v: abs(v-neutral))
+            elif j == 0:
+                endpoint = lo
+            elif j == n-1:
+                endpoint = hi
+            else:
+                endpoint = None
+            plan[slot] = recipe, (lower, upper), endpoint
+    return plan
+
+
+def generate_batch(scene, recipes, seed, count, validate, *, initial=False):
     """validate(changes) checks the projected baseline and raises ValueError on rejection."""
     if count < 1 or not recipes:
         raise ValueError("positive count and at least one supported recipe required")
@@ -96,11 +130,16 @@ def generate_batch(scene, recipes, seed, count, validate):
     validate([])
     rng = random.Random(seed)
     rows, rejected = [], Counter()
+    slots = initial_slots(scene, recipes, count) if initial else {}
+    missed_endpoints = []
     for index in range(count):
         # A trusted control every ten slots; targeted draws retain unconditional exploration.
         control = index % 10 == 0
         weights = [r.get("weight", 1) for r in recipes]
-        recipe = None if control else rng.choices(recipes, weights=weights)[0]
+        planned = slots.get(index)
+        recipe = None
+        if not control:
+            recipe = planned[0] if planned else rng.choices(recipes, weights=weights)[0]
         band = recipe.get("focus") if recipe and rng.random() < 0.65 else None
         for attempt in range(120):
             if attempt >= 80 and not control:
@@ -108,7 +147,10 @@ def generate_batch(scene, recipes, seed, count, validate):
                 recipe = rng.choices(recipes, weights=weights)[0]
                 band = None
             factor = recipe["factor"] if recipe else None
-            value = rng.uniform(*recipe["range"]) if recipe else None
+            if planned and attempt < 40:
+                value = planned[2] if attempt == 0 and planned[2] is not None else rng.uniform(*planned[1])
+            else:
+                value = rng.uniform(*recipe["range"]) if recipe else None
             entities, changes = realise(scene, factor, value)
             features = measure(entities)
             if recipe:
@@ -119,6 +161,8 @@ def generate_batch(scene, recipes, seed, count, validate):
                 validate(changes)
             except ValueError as exc:
                 rejected[str(exc)] += 1
+                if planned and attempt == 0 and planned[2] is not None:
+                    missed_endpoints.append(dict(factor=factor, value=value, reason=str(exc)))
                 continue
             env_id = "env-" + digest([scene.key, changes, seed, index])
             rows.append(dict(environment_id=env_id, factor=factor, parameter=value, changes=changes,
@@ -127,7 +171,8 @@ def generate_batch(scene, recipes, seed, count, validate):
         else:
             raise ValueError(f"could not generate valid instance {index}: {dict(rejected)}")
     return dict(seed=seed, scene_key=scene.key, recipes=deepcopy(recipes), environments=rows,
-                rejections=dict(rejected))
+                rejections=dict(rejected), sampling="boundary_stratified" if initial else "procedural",
+                rejected_endpoints=missed_endpoints)
 
 
 def discover(batch, feedback):
@@ -181,7 +226,7 @@ def adapt_recipes(scene, recipes, findings):
             continue
         recipe.pop("focus", None)
         if "all_failed" in finding:
-            neutral = 0 if cap["op"] == "translate" else 1
+            neutral = 1 if cap["op"] == "scale_property" else 0
             recipe["range"] = [(v + neutral) / 2 for v in recipe["range"]]
             recipe["weight"] = 0.5
         else:
