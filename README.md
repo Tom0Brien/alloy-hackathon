@@ -106,6 +106,31 @@ Building the compact robot also turned up two Isaac details: a PhysX articulatio
 
 `sim/franka_probe.py` checks NVIDIA's stock Franka pick-and-place on Antioch; it passed on Isaac 6.0.1 (cube placed 1.7 cm from target). `sim/mobile_probe.py` measures the Ridgeback + Franka (joint names, footprint, arm mount 0.30 m ahead of the base centre at 0.28 m) and checks base driving and arm IK.
 
+### Alloy missions (`pipeline alloy`)
+
+Each downloaded Antioch run becomes an Alloy mission, a folder holding `run.mcap` and `metadata.json`, so an Alloy agent can diagnose the controller or the scene from the run's own data:
+
+```bash
+uv run python -m pipeline alloy outputs/<invocation_id>      # -> alloy_missions/<scene>-<run>/
+```
+
+The MCAP uses JSON messages under Foxglove schema names, so Foxglove and Alloy display it directly:
+
+- `/tf`: base and hand poses
+- `/scene`: desk, clutter, bin volume and the cans as they move
+- `/task/state`: controller phase, positions, and hand–can and base–can distances
+- `/events`: phase changes, clutter contacts, per-can outcomes and failed checks
+- `/result`: the full result record
+- `/camera/review`: review camera JPEGs at 10 Hz
+
+`metadata.json` holds flat filter keys (scene, robot, outcome, failure reasons, failed checks) and a `diagnosis` for each can that did not reach the bin. Each diagnosis contains:
+
+- the measured evidence, compared against the cans the same run cleared
+- hints labelled `controller` or `environment`
+- the counterfactual runs that would settle which one it is
+
+Example: the IMG_2125 desk, can 2. The hand lined up within 2 mm over the can, but stopped 3.2 cm short of the grasp pose; the cleared cans were reached within 0.7 cm. Its fingertip hit a metallic bottle 2.4 cm away. The export proposes three counterfactual runs: move the bottle, move the can, or rotate the grasp.
+
 ## AI tools used
 
 - Claude Code (Claude Opus 5.5): pipeline, scenario and test code, and planning.

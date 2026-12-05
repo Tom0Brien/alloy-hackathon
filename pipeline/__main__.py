@@ -230,8 +230,19 @@ def main(argv: list[str] | None = None) -> int:
     ingest.add_argument("--check", action="store_true", help="publish, then run scene_check (implies --push)")
     ingest.add_argument("--eval", action="store_true", help="publish, check, then evaluate the robot (implies --check)")
     _add_eval_args(ingest)
+    alloy = commands.add_parser("alloy", help="export downloaded runs as Alloy missions (.mcap + metadata.json)")
+    alloy.add_argument("invocation", help="outputs/<invocation_id> (with summary.json and run folders)")
+    alloy.add_argument("--out", default="alloy_missions", help="missions are written to <out>/<scene>-<run>/")
+    alloy.add_argument("--video-hz", type=float, default=10.0, help="review camera frame rate in the MCAP (0: none)")
     args = parser.parse_args(argv)
 
+    if args.command == "alloy":
+        from pipeline.alloy_export import export_invocation
+
+        for mission in export_invocation(Path(args.invocation), Path(args.out), args.video_hz):
+            size = mission.mcap.stat().st_size / 2**20
+            print(f"alloy   {mission.folder}  ({size:.1f} MiB)  {mission.metadata['diagnosis_summary']}")
+        return 0
     if args.command == "ingest":
         return _ingest(args)
     if args.command == "build":

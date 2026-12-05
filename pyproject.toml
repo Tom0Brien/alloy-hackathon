@@ -5,6 +5,7 @@ description = "Phone-captured desk scenes turned into repeatable Antioch robot e
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "antioch-sim[isaac-sim]==0.6.21",
+    "mcap>=1.7.0",
     "usd-core>=26.11",
 ]
 
