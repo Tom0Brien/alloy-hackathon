@@ -12,6 +12,7 @@ from scene_review import render_scene
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(os.environ.get("CAPTURE_PORT", "8765"))
+MAX_CORRECTIONS = 5
 FIELDS = ("x", "y", "z", "width", "depth", "height", "yaw", "tilt")
 properties = {key: {"type": "number"} for key in FIELDS}
 properties.update(name={"type": "string"}, shape={"type": "string", "enum": ["box", "cylinder"]})
@@ -108,7 +109,7 @@ def detect(images, key, reference):
     review_schema = record({"finding": {"type": "string"},
                             "corrected_scene": {"anyOf": [SCHEMA, {"type": "null"}]}})
     history = []
-    for attempt in range(3):
+    for attempt in range(MAX_CORRECTIONS + 1):
         draft.update(reference)
         scene = {k: v for k, v in draft.items() if k != "laptops"}
         scene["objects"] = [dict(obj) for obj in draft["objects"]]
@@ -137,7 +138,7 @@ def detect(images, key, reference):
             {"type":"input_image","image_url":preview}], review_schema)
         history.append(assessment["finding"])
         corrected = assessment["corrected_scene"]
-        if corrected is None or attempt == 2:
+        if corrected is None or attempt == MAX_CORRECTIONS:
             return dict(scene, preview=preview, review=history, revisions=attempt,
                         accepted=corrected is None)
         draft = corrected
