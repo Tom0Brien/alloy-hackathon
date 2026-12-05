@@ -60,6 +60,13 @@ def witnesses(*sources):
     return items
 
 
+def feasibility(*sources):
+    """Compatibility accessor. Legacy free text is still readable as unverified evidence."""
+    binding = {k: v for source in reversed(sources) for k, v in source.items() if v is not None}
+    binding["feasibility_evidence"] = witnesses(*sources)
+    return assess_evidence(binding)["feasibility"]
+
+
 def normalise_feedback(raw):
     if isinstance(raw, list):
         return [row for item in raw for row in normalise_feedback(item)]
@@ -77,7 +84,8 @@ def normalise_feedback(raw):
                   and metrics.get("timeout_scope") == "task")):
                 status, success = "completed", False
             elif outcome in {"timeout", "timed_out"}:
-                status = "error"
+                status = ("error" if metrics.get("timeout_scope") in {"simulator", "infrastructure"}
+                          or raw.get("source") == "Antioch fixed-policy run" else "unknown_timeout")
             elif outcome in {"passed", "failed"} and type(count) is int and type(total) is int and 0 <= count <= total and total > 0:
                 gap_violation = any(type(metrics.get(k)) in (float, int) and metrics[k] < 0 for k in
                                     ("min_base_desk_gap_m", "min_base_obstacle_gap_m"))
@@ -106,7 +114,7 @@ def normalise_feedback(raw):
     if status in {"simulator_error", "infrastructure_error", "simulator_timeout"}:
         status = "error"
     if status in {"timeout", "timed_out"} and raw.get("timeout_scope") != "task":
-        status = "error"
+        status = "error" if raw.get("timeout_scope") in {"simulator", "infrastructure"} else "unknown_timeout"
     if status != "error" and raw.get("environment_valid") is False:
         status = "invalid_environment"
     success = raw.get("success")
@@ -155,7 +163,15 @@ def join_team_results(batch, rows):
             if batch.get("task") and row.get("task") not in (None, batch["task"]):
                 raise ValueError("result task differs from manifest")
             row["task"] = batch.get("task") or row.get("task")
-            if row.get("source") == "Antioch fixed-policy run" and (not row.get("policy_version") or row["policy_version"] != batch.get("policy_version")):
+            if row.get("source") == "Antioch fixed-policy run" and (
+                    not row.get("policy_version") or row["policy_version"] != batch.get("policy_version")):
                 raise ValueError("owner controller revision missing or mismatched")
             assess_evidence(row)
+    successful = {(r.get("environment_id"), r.get("scene_version"), r.get("task")) for r in rows
+                  if outcome_category(r) == "successes"}
+    for row in rows:
+        binding = row.get("environment_id"), row.get("scene_version"), row.get("task")
+        if row.get("feasibility") == "infeasible" and all(binding) and binding in successful:
+            row.update(feasibility="unknown", evidence_conflict=True)
+            row["evidence_issues"].append("completed success on the same bound task")
     return rows

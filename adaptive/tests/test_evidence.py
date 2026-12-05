@@ -42,3 +42,12 @@ class EvidenceTest(unittest.TestCase):
         row = self.assess(self.witness, environment_id=None, task=None)
         self.assertEqual(row["feasibility"], "unknown")
         self.assertEqual(join_team_results(batch, [row])[0]["feasibility"], "feasible")
+
+    def test_conflict_across_bound_runs_and_untyped_timeout(self):
+        witness = dict(self.witness, kind="necessary_constraint", method="measurement",
+                       constraint_id="opening", violated=True)
+        rows = [self.assess(witness), self.assess(None, success=True, run_id="observed")]
+        joined = join_team_results(dict(task="carry", environments=[self.row]), rows)
+        self.assertEqual([outcome_category(r) for r in joined], ["failure_attribution_unknown", "successes"])
+        self.assertTrue(joined[0]["evidence_conflict"])
+        self.assertEqual(outcome_category(self.assess(None, status="timeout")), "unscored")
