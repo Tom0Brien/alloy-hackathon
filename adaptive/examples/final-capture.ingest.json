@@ -1,0 +1,24 @@
+{
+  "name": "final-round-workspace",
+  "desk_height": 0.68,
+  "roles": {
+    "/Workspace/Assembly_0/Desktop": "support",
+    "/Workspace/Assembly_0/Object_3_Pedestal1": "obstacle",
+    "/Workspace/Object_1_RedBull_Can1": "target",
+    "/Workspace/Object_2_Wireless_Mouse1": "clutter",
+    "/Workspace/Assembly_4/Object_4_Laptop1_base": "clutter",
+    "/Workspace/Assembly_4/Object_5_Laptop1_screen": "clutter"
+  },
+  "adaptive": {
+    "source_sha256": "21eeb2308331e325664161b3a539d6f73383a6df3df28534d909ddeee65c020f",
+    "floor_registration": "Estimated from the reconstructed central pedestal. No independent height measurement.",
+    "target_overrides": {
+      "/Workspace/Object_1_RedBull_Can1": {
+        "detected_diameter_m": 0.07,
+        "diameter_m": 0.053,
+        "mass_kg": 0.015,
+        "provenance": "Owner-proposed nominal diameter for a 250 ml can; exact instance unmeasured. Provisional empty-can mass; fill state unconfirmed."
+      }
+    }
+  }
+}

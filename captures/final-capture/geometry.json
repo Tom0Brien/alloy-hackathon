@@ -1,0 +1,321 @@
+{
+  "source": "detected-workspace-3-corrected (2).usda",
+  "calibration": {
+    "scenario": "clear_desk_mobile",
+    "frame": {
+      "desk_yaw_deg": 0.0,
+      "desk_centre_capture_m": [
+        0.3,
+        0.3
+      ],
+      "floor_z_capture_m": -0.68,
+      "floor_from": "sidecar desk_height"
+    },
+    "scale_check": null,
+    "warnings": [
+      "no desk_eval:schema on /Workspace (expected 'desk-eval/scene@1')",
+      "no capture:id on /Workspace: results cannot be traced back to the scan",
+      "no capture:tool on /Workspace: results cannot be traced back to the scan",
+      "no capture:time on /Workspace: results cannot be traced back to the scan",
+      "/Workspace/Object_1_RedBull_Can1: class 'object_1_redbull_can1' is modelled as a cylinder",
+      "Retained captured floor support /Workspace/Assembly_0/Object_3_Pedestal1; omitted generated desk legs."
+    ],
+    "objects": [
+      {
+        "path": "/Workspace/Assembly_0/Desktop",
+        "role": "support",
+        "class": "desk",
+        "source": "sidecar",
+        "confidence": null,
+        "min_m": [
+          -0.3,
+          -0.3,
+          0.65
+        ],
+        "max_m": [
+          0.3,
+          0.3,
+          0.68
+        ],
+        "prim_type": "Cylinder"
+      },
+      {
+        "path": "/Workspace/Assembly_0/Object_3_Pedestal1",
+        "role": "obstacle",
+        "class": "object_3_pedestal1",
+        "source": "sidecar",
+        "confidence": null,
+        "min_m": [
+          -0.065,
+          -0.065,
+          0.0
+        ],
+        "max_m": [
+          0.065,
+          0.065,
+          0.65
+        ],
+        "prim_type": "Cylinder",
+        "attached_to": [
+          "/Workspace/Assembly_0/Desktop"
+        ],
+        "joint": "fixed"
+      },
+      {
+        "path": "/Workspace/Object_1_RedBull_Can1",
+        "role": "target",
+        "class": "object_1_redbull_can1",
+        "source": "sidecar",
+        "confidence": null,
+        "min_m": [
+          0.1635,
+          0.0335,
+          0.68
+        ],
+        "max_m": [
+          0.2165,
+          0.0865,
+          0.81
+        ],
+        "prim_type": "Cylinder"
+      },
+      {
+        "path": "/Workspace/Object_2_Wireless_Mouse1",
+        "role": "clutter",
+        "class": "object_2_wireless_mouse1",
+        "source": "sidecar",
+        "confidence": null,
+        "min_m": [
+          -0.2623,
+          -0.0193,
+          0.68
+        ],
+        "max_m": [
+          -0.1777,
+          0.0993,
+          0.72
+        ],
+        "prim_type": "Cube"
+      },
+      {
+        "path": "/Workspace/Assembly_4/Object_4_Laptop1_base",
+        "role": "clutter",
+        "class": "object_4_laptop1_",
+        "source": "sidecar",
+        "confidence": null,
+        "min_m": [
+          -0.16,
+          -0.05,
+          0.68
+        ],
+        "max_m": [
+          0.14,
+          0.17,
+          0.7
+        ],
+        "prim_type": "Cube"
+      },
+      {
+        "path": "/Workspace/Assembly_4/Object_5_Laptop1_screen",
+        "role": "clutter",
+        "class": "object_5_laptop1_",
+        "source": "sidecar",
+        "confidence": null,
+        "min_m": [
+          -0.16,
+          -0.1018,
+          0.7
+        ],
+        "max_m": [
+          0.14,
+          -0.0403,
+          0.8958
+        ],
+        "prim_type": "Cube",
+        "attached_to": [
+          "/Workspace/Assembly_4/Object_4_Laptop1_base"
+        ],
+        "joint": "hinged"
+      }
+    ],
+    "cans": [
+      {
+        "position": [
+          0.19,
+          0.06
+        ],
+        "radius": 0.0265,
+        "height": 0.13,
+        "mass": 0.015,
+        "from": "/Workspace/Object_1_RedBull_Can1"
+      }
+    ],
+    "capture_metadata": {
+      "capture:id": null,
+      "capture:tool": null,
+      "capture:time": null,
+      "desk_eval:schema": null
+    },
+    "calibration": {
+      "source_sha256": "21eeb2308331e325664161b3a539d6f73383a6df3df28534d909ddeee65c020f",
+      "floor_registration": "Estimated from the reconstructed central pedestal. No independent height measurement.",
+      "target_overrides": {
+        "/Workspace/Object_1_RedBull_Can1": {
+          "detected_diameter_m": 0.07,
+          "diameter_m": 0.053,
+          "mass_kg": 0.015,
+          "provenance": "Owner-proposed nominal diameter for a 250 ml can; exact instance unmeasured. Provisional empty-can mass; fill state unconfirmed."
+        }
+      }
+    },
+    "inputs": {
+      "scene": {
+        "name": "detected-workspace-3-corrected (2).usda",
+        "sha256": "21eeb2308331e325664161b3a539d6f73383a6df3df28534d909ddeee65c020f"
+      },
+      "sidecar": {
+        "name": "final-capture.ingest.json",
+        "sha256": "a66594c947a965284bad76031bb2b93af36651bf8f918a15e117decfb78aad0d"
+      }
+    }
+  },
+  "objects": [
+    {
+      "path": "/Workspace/Assembly_0/Desktop",
+      "type": "Cylinder",
+      "role": "support",
+      "collision": true,
+      "rigid_body": false,
+      "operations": {
+        "xformOp:translate": "(0.3, 0.3, -0.015)",
+        "xformOp:rotateZ": "0.0",
+        "xformOp:rotateX": "0.0",
+        "xformOp:scale": "(0.6, 0.6, 0.03)"
+      }
+    },
+    {
+      "path": "/Workspace/Assembly_0/Object_3_Pedestal1",
+      "type": "Cylinder",
+      "role": "obstacle",
+      "collision": true,
+      "rigid_body": false,
+      "operations": {
+        "xformOp:translate": "(0.3, 0.3, -0.355)",
+        "xformOp:rotateZ": "0.0",
+        "xformOp:rotateX": "0.0",
+        "xformOp:scale": "(0.13, 0.13, 0.65)"
+      }
+    },
+    {
+      "path": "/Workspace/Object_1_RedBull_Can1",
+      "type": "Cylinder",
+      "role": "target",
+      "collision": true,
+      "rigid_body": false,
+      "operations": {
+        "xformOp:translate": "(0.49, 0.36, 0.065)",
+        "xformOp:rotateZ": "0.0",
+        "xformOp:rotateX": "0.0",
+        "xformOp:scale": "(0.07, 0.07, 0.13)"
+      }
+    },
+    {
+      "path": "/Workspace/Object_2_Wireless_Mouse1",
+      "type": "Cube",
+      "role": "clutter",
+      "collision": true,
+      "rigid_body": false,
+      "operations": {
+        "xformOp:translate": "(0.08, 0.34, 0.02)",
+        "xformOp:rotateZ": "8.0",
+        "xformOp:rotateX": "0.0",
+        "xformOp:scale": "(0.07, 0.11, 0.04)"
+      },
+      "circle_to_projected_hull_gap_m": 0.3472933702032451,
+      "full_projected_footprint_edge_clearance_m": 0.02280762614814147
+    },
+    {
+      "path": "/Workspace/Assembly_4/Object_4_Laptop1_base",
+      "type": "Cube",
+      "role": "clutter",
+      "collision": true,
+      "rigid_body": false,
+      "operations": {
+        "xformOp:translate": "(0.29, 0.36, 0.01)",
+        "xformOp:rotateZ": "180.0",
+        "xformOp:rotateX": "0.0",
+        "xformOp:scale": "(0.3, 0.22, 0.02)"
+      },
+      "circle_to_projected_hull_gap_m": 0.023500000000000045,
+      "full_projected_footprint_edge_clearance_m": 0.06654764940142496
+    },
+    {
+      "path": "/Workspace/Assembly_4/Object_5_Laptop1_screen",
+      "type": "Cube",
+      "role": "clutter",
+      "collision": true,
+      "rigid_body": false,
+      "operations": {
+        "xformOp:translate": "(0.29, 0.25482962913144536, 0.021294095225512604)",
+        "xformOp:rotateZ": "180.0",
+        "xformOp:rotateX": "-15.0",
+        "xformOp:scale": "(0.3, 0.01, 0.2)",
+        "xformOp:translate:fromHinge": "(0, 0, 0.5)"
+      },
+      "circle_to_projected_hull_gap_m": 0.08560827111481685,
+      "full_projected_footprint_edge_clearance_m": 0.11037966135891003
+    }
+  ],
+  "target_edge_clearance_m": 0.07425141154828724,
+  "candidate_robot": {
+    "type": "compact_franka",
+    "start": [
+      -1.2,
+      -1.0,
+      0.0
+    ]
+  },
+  "candidate_goal": {
+    "surface": "floor",
+    "center": [
+      0.9,
+      -0.75
+    ],
+    "inner_size": [
+      0.3,
+      0.3
+    ],
+    "wall_height": 0.3,
+    "wall_thickness": 0.01,
+    "flare_deg": 4.0
+  },
+  "diagnostic_usd_checks": [
+    {
+      "role": "baseline",
+      "test_only": true,
+      "scene_version": "sha-b426eedb99e8",
+      "start_xy_m": [
+        0.19,
+        0.06
+      ]
+    },
+    {
+      "role": "test-offset-positive",
+      "test_only": true,
+      "scene_version": "sha-f2a2092bcb10",
+      "start_xy_m": [
+        0.21,
+        0.06
+      ]
+    },
+    {
+      "role": "test-offset-negative",
+      "test_only": true,
+      "scene_version": "sha-5759544b4de8",
+      "start_xy_m": [
+        0.175,
+        0.06
+      ]
+    }
+  ]
+}

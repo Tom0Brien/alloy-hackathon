@@ -1,0 +1,89 @@
+#usda 1.0
+(
+    defaultPrim = "Workspace"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+def Xform "Workspace"
+{
+    def Xform "Assembly_0"
+    {
+    def Cylinder "Desktop" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (0.3, 0.3, -0.015)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.6, 0.6, 0.03)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_3_Pedestal1" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        custom rel capture:attachedTo = </Workspace/Assembly_0/Desktop>
+        custom token capture:joint = "fixed"
+        double3 xformOp:translate = (0.3, 0.3, -0.355)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.13, 0.13, 0.65)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    }
+    def Cylinder "Object_1_RedBull_Can1" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (0.49, 0.36, 0.065)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.07, 0.07, 0.13)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cube "Object_2_Wireless_Mouse1" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double size = 1
+        
+        double3 xformOp:translate = (0.08, 0.34, 0.02)
+        double xformOp:rotateZ = 8
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.07, 0.11, 0.04)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Xform "Assembly_4"
+    {
+    def Cube "Object_4_Laptop1_base" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double size = 1
+        
+        double3 xformOp:translate = (0.29, 0.36, 0.01)
+        double xformOp:rotateZ = 180
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.3, 0.22, 0.02)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cube "Object_5_Laptop1_screen" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double size = 1
+        custom rel capture:attachedTo = </Workspace/Assembly_4/Object_4_Laptop1_base>
+        custom token capture:joint = "hinged"
+        double3 xformOp:translate = (0.29, 0.25482962913144536, 0.021294095225512604)
+        double xformOp:rotateZ = 180
+        double xformOp:rotateX = -15
+        double3 xformOp:scale = (0.3, 0.01, 0.2)
+        double3 xformOp:translate:fromHinge = (0, 0, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale", "xformOp:translate:fromHinge"]
+    }
+    }
+}

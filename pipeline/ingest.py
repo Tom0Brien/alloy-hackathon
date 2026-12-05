@@ -338,19 +338,30 @@ def ingest_capture(
         warnings.append("round desk: the evaluation treats it as its bounding rectangle when parking a mobile robot")
 
     # Targets: captured ones become rigid stand-ins; the sidecar can add more (capture frame XY).
+    # Sidecar target_overrides (keyed by prim path) correct a detected size or set a mass, e.g. a 70 mm detection
+    # of what is known to be a 53 mm slim can. The adaptive generator's sidecars nest them under "adaptive".
+    overrides = side.get("target_overrides") or side.get("adaptive", {}).get("target_overrides", {})
     cans = []
     for item, block in targets:
         sx, sy, sz = (block.max[k] - block.min[k] for k in range(3))
         if item.cylinder is None:
             warnings.append(f"{item.path}: class {item.cls!r} is not an upright cylinder; modelled as one from its bounding box")
         radius, height = item.cylinder if item.cylinder else ((sx + sy) / 4, sz)
+        mass = DEFAULT_CAN["mass"]
+        override = overrides.get(item.path, {})
+        if "diameter_m" in override:
+            radius = float(override["diameter_m"]) / 2
+        if "height_m" in override:
+            height = float(override["height_m"])
+        mass = float(override.get("mass_kg", mass))
         cans.append(
             {
                 "position": [round((block.min[0] + block.max[0]) / 2, 4), round((block.min[1] + block.max[1]) / 2, 4)],
                 "radius": round(radius, 4),
                 "height": round(height, 4),
-                "mass": DEFAULT_CAN["mass"],
+                "mass": mass,
                 "from": item.path,
+                **({"override": override} if override else {}),
             }
         )
     for can in side.get("targets", []):
@@ -414,7 +425,14 @@ def ingest_capture(
             if item.role == "goal":
                 out.GetPrimAtPath(scene_path(item.path)).SetActive(False)
     support_bottom = min(capture_to_scene.Transform(p)[2] for p in desk.corners)
-    if support_bottom > 0.05:  # a floating desktop: give it legs
+    # A captured column (pedestal, legs) from the floor up to the desktop's underside already holds it up.
+    columns = [
+        e["path"] for e in entries
+        if e["path"] != desk.path and e["role"] not in ("target", "visual", "floor")
+        and e["min_m"][2] < 0.05 and e["max_m"][2] >= support_bottom - 0.03
+        and abs((e["min_m"][0] + e["max_m"][0]) / 2) <= half_x and abs((e["min_m"][1] + e["max_m"][1]) / 2) <= half_y
+    ]
+    if support_bottom > 0.05 and not columns:  # a floating desktop: give it legs
         build_scene.add_desk_legs(out, "/Scene/DeskLegs", (-half_x, -half_y, half_x, half_y), support_bottom)
         warnings.append(f"desk has no legs in the capture; added legs under its {support_bottom:.2f} m underside")
     build_scene.add_robot_mount(out, spec)

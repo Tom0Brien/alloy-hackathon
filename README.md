@@ -29,6 +29,16 @@ Results land in `outputs/<invocation>/` (`summary.json`, per-run `video.mp4`, tr
 
 `uv run pytest` covers both sides, including `tests/test_capture_integration.py`. That test runs the capture tool's real exporter (needs `node`) on a stored model response and ingests the result, so changes to the capture tool that break the handoff fail it.
 
+## Adaptive scene variations
+
+`adaptive/` takes a captured scene and generates layout variations of it: targets moved, distances to clutter,
+the bin or the robot changed. It preflights them and runs them through `scene_check` and the robot evaluation
+on Antioch. The results feed back into the next batch to aim at layouts that break the robot. See
+[docs/adaptive-pilot.md](docs/adaptive-pilot.md). `captures/final-capture/` is the real reconstructed desk it
+was developed on: a round 60 cm table on a pedestal, a laptop, a mouse and a Red Bull can. Its sidecar corrects
+the detected 70 mm can to a 53 mm slim can. Ingest honours that override and keeps the captured pedestal
+instead of adding legs.
+
 ## Run the pipeline
 
 ```bash

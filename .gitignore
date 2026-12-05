@@ -46,3 +46,4 @@ build/
 # Reconstruction captures are small, hand-checked fixtures: keep their USD
 !captures/**/*.usda
 captures/**/eval.log
+runs/
