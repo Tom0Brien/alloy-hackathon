@@ -4,6 +4,14 @@ The generator varies one declared factor per environment, always from the truste
 
 ## Run a local feedback loop
 
+Run both batches and score them with the fixed synthetic evaluator in one command:
+
+```sh
+python -m adaptive.examples.demo
+```
+
+The command prints each batch's failure count and the directory containing the scenes, manifests and feedback. Pass a new directory as the final argument to choose where they are saved.
+
 From the repository root, use Python 3.12. These commands use synthetic inspection outcomes and the offline designer.
 
 ```sh

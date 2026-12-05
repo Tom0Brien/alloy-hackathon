@@ -34,6 +34,20 @@ def generate(*args):
 
 
 class InterfaceTest(unittest.TestCase):
+    def test_round_desktop_keeps_pedestal_fixed(self):
+        from adaptive.adapters.capture import DetectionAdapter
+
+        part = dict(name="block", shape="box", width=10, depth=10, height=10,
+                    x=50, y=75, z=5, yaw=0, tilt=0)
+        pedestal = dict(part, name="pedestal", x=50, y=50, height=60, z=-33)
+        adapter = DetectionAdapter(dict(desk_width_cm=100, desk_depth_cm=100, desktop_shape="cylinder",
+                                        objects=[part, pedestal]))
+        move = dict(entity="assembly", field="xy", value=[0.6, 0.75])
+        adapter.validate([move])
+        self.assertEqual(adapter.project([move])["objects"][1], pedestal)
+        with self.assertRaisesRegex(ValueError, "elliptical desktop"):
+            adapter.validate([dict(move, value=[0.94, 0.75])])
+
     @unittest.skipUnless(USD, "optional OpenUSD bindings required")
     def test_detected_object_json_and_usda(self):
         # Synthetic detector response and the upstream objectScene() export of that response.

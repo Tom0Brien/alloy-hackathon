@@ -79,7 +79,7 @@ def measure(entities):
         for other, neighbour in positioned[:i]:
             features[f"distance/{other}/{key}"] = math.dist(entity["xy"], neighbour["xy"])
         support = entities.get(entity.get("support"))
-        if support and support.get("size") and support.get("xy") is not None and entity.get("size"):
+        if support and support.get("shape") != "cylinder" and support.get("size") and support.get("xy") is not None and entity.get("size"):
             features[f"edge/{key}"] = min(
                 (s - w) / 2 - abs(a - b) for s, w, a, b in
                 zip(support["size"], entity["size"], support["xy"], entity["xy"], strict=True)

@@ -1,11 +1,10 @@
 """Adapter for capture/geometry.js workspace exports, with optional OpenUSD bindings."""
 
-from .scene import SceneAdapter
-from .capture import layout
+from .capture import CaptureLayoutAdapter, layout
 from adaptive.core import digest
 
 
-class CaptureAdapter(SceneAdapter):
+class CaptureAdapter(CaptureLayoutAdapter):
     suffix = ".usda"
 
     def __init__(self, path, task=None):
@@ -43,8 +42,13 @@ class CaptureAdapter(SceneAdapter):
                 matrix = UsdGeom.Xformable(prim).GetLocalTransformation()
                 if any(abs(matrix[i][j]) > 1e-9 for i in range(3) for j in range(3) if i != j):
                     raise ValueError("rotated support requires polygon containment")
-                desk = dict(footprint, role="support")
+                cylinder = prim.IsA(UsdGeom.Cylinder)
+                if cylinder and UsdGeom.Cylinder(prim).GetAxisAttr().Get() != "Z":
+                    raise ValueError("unsupported desktop cylinder axis")
+                desk = dict(footprint, role="support", shape="cylinder" if cylinder else "box")
             else:
+                if detected and box.GetMax()[2] <= 1e-9 and box.GetMidpoint()[2] < 0:
+                    continue
                 self.parts[str(prim.GetPath())] = ops[0].GetOpName()
                 parts[name] = footprint
         self.assembly = "laptop" if manual else "assembly"
