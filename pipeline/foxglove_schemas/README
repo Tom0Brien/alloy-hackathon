@@ -1,0 +1,2 @@
+JSON schemas from the npm package @foxglove/schemas 1.6.4 (MIT License, Copyright (c) Foxglove Technologies Inc.),
+embedded in exported MCAP files so viewers decode the messages with the standard definitions.
