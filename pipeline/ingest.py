@@ -70,6 +70,7 @@ class Item:
     confidence: float | None = None
     corners: list[Gf.Vec3d] = field(default_factory=list)  # capture frame
     yaw_deg: float = 0.0
+    cylinder: tuple[float, float] | None = None  # (radius, height) when the object is a single upright cylinder
 
 
 @dataclass
@@ -87,19 +88,60 @@ class IngestResult:
 
 
 def _box_corners(cache: UsdGeom.BBoxCache, prim: Usd.Prim) -> list[Gf.Vec3d]:
-    bbox = cache.ComputeWorldBound(prim)
-    rng, matrix = bbox.GetRange(), bbox.GetMatrix()
-    if rng.IsEmpty():
-        return []
-    lo, hi = rng.GetMin(), rng.GetMax()
-    return [matrix.Transform(Gf.Vec3d(x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+    """Oriented-box corners of every gprim in the subtree (exact for rotated objects, unlike a group's AABB)."""
+    corners = []
+    for p in Usd.PrimRange(prim):
+        if not p.IsA(UsdGeom.Gprim) or not p.IsActive():
+            continue
+        bbox = cache.ComputeWorldBound(p)
+        rng, matrix = bbox.GetRange(), bbox.GetMatrix()
+        if rng.IsEmpty():
+            continue
+        lo, hi = rng.GetMin(), rng.GetMax()
+        corners += [matrix.Transform(Gf.Vec3d(x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+    return corners
 
 
 def _yaw_of(prim: Usd.Prim) -> float:
-    """Yaw (deg) of the prim's local X axis in the capture frame, folded into [-45, 45)."""
-    m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()) if prim.IsA(UsdGeom.Xformable) else Gf.Matrix4d(1)
-    yaw = math.degrees(math.atan2(m[0][1], m[0][0]))
+    """Yaw (deg) of the object's footprint in the capture frame, folded into [-45, 45).
+
+    Taken from the largest-footprint gprim in the prim's subtree, so a labelled group (desk = top + legs) gets
+    its top's orientation rather than the group's own (often identity) transform.
+    """
+    best, best_area = None, -1.0
+    for p in Usd.PrimRange(prim):
+        if not p.IsA(UsdGeom.Gprim):
+            continue
+        m = UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        extent = UsdGeom.Boundable(p).ComputeExtent(Usd.TimeCode.Default()) if p.IsA(UsdGeom.Boundable) else None
+        if extent is None and p.IsA(UsdGeom.Cube):
+            extent = [Gf.Vec3f(-0.5), Gf.Vec3f(0.5)]
+        if not extent:
+            continue
+        sx = (extent[1][0] - extent[0][0]) * Gf.Vec3d(m[0][0], m[0][1], m[0][2]).GetLength()
+        sy = (extent[1][1] - extent[0][1]) * Gf.Vec3d(m[1][0], m[1][1], m[1][2]).GetLength()
+        if sx * sy > best_area:
+            best, best_area = m, sx * sy
+    if best is None:
+        return 0.0
+    yaw = math.degrees(math.atan2(best[0][1], best[0][0]))
     return (yaw + 45.0) % 90.0 - 45.0
+
+
+def _cylinder_of(prim: Usd.Prim) -> tuple[float, float] | None:
+    """Exact (radius, height) of an upright Z-axis cylinder, from its attributes and scale (rotation-invariant)."""
+    if not prim.IsA(UsdGeom.Cylinder):
+        return None
+    cyl = UsdGeom.Cylinder(prim)
+    if cyl.GetAxisAttr().Get() != UsdGeom.Tokens.z:
+        return None
+    m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+    sx = Gf.Vec3d(m[0][0], m[0][1], m[0][2]).GetLength()
+    sy = Gf.Vec3d(m[1][0], m[1][1], m[1][2]).GetLength()
+    sz = Gf.Vec3d(m[2][0], m[2][1], m[2][2]).GetLength()
+    if abs(m[2][2] / sz) < 0.99:  # tipped over: fall back to the bounding box
+        return None
+    return float(cyl.GetRadiusAttr().Get()) * (sx + sy) / 2, float(cyl.GetHeightAttr().Get()) * sz
 
 
 def _label(prim: Usd.Prim, key: str):
@@ -153,7 +195,10 @@ def assign_roles(stage: Usd.Stage, sidecar_roles: dict[str, str]) -> tuple[list[
             raise IngestError(f"{path}: semantic:role {role!r} is not one of {CAPTURE_ROLES}")
         cls = _label(prim, SEMANTIC_CLASS) or re.sub(r"(base|screen|top|lid|body)$", "", prim.GetName().lower()) or prim.GetName().lower()
         items.append(
-            Item(path, role or "", str(cls), source, _label(prim, SEMANTIC_CONFIDENCE), _box_corners(cache, prim), _yaw_of(prim))
+            Item(
+                path, role or "", str(cls), source, _label(prim, SEMANTIC_CONFIDENCE),
+                _box_corners(cache, prim), _yaw_of(prim), _cylinder_of(prim),
+            )
         )
         it.PruneChildren()
     return items, warnings
@@ -270,11 +315,12 @@ def ingest_capture(
         sx, sy, sz = (block.max[k] - block.min[k] for k in range(3))
         if item.cls not in ("can", "bottle", "cup", ""):
             warnings.append(f"{item.path}: class {item.cls!r} is modelled as a cylinder")
+        radius, height = item.cylinder if item.cylinder else ((sx + sy) / 4, sz)
         cans.append(
             {
                 "position": [round((block.min[0] + block.max[0]) / 2, 4), round((block.min[1] + block.max[1]) / 2, 4)],
-                "radius": round((sx + sy) / 4, 4),
-                "height": round(sz, 4),
+                "radius": round(radius, 4),
+                "height": round(height, 4),
                 "mass": DEFAULT_CAN["mass"],
                 "from": item.path,
             }

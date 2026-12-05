@@ -47,6 +47,13 @@ run that touches them. Obstacles on the floor are routed around by the mobile ro
 `captures/workspace_proto/` holds the reconstruction pipeline's first prototype and a sidecar that fills in what
 it lacks (desk height, cans, robot, bin).
 
+`captures/dummy_office/office.usda` is a synthetic stand-in for the image-to-scene pipeline that follows the spec
+exactly, written by `scripts/make_dummy_capture.py`. It has a labelled desk group rotated 12° off-origin, a
+laptop, mug and notebook, four cans (one 355 ml), a chair and a cabinet, a visual-only rug, and capture metadata.
+It ingests with no sidecar and no warnings. With `--robot compact_franka` it passes `scene_check` and clears 4/4
+with no clutter contact. The desk-side Franka is correctly rejected, because a 1.4 m desk puts a can out of its
+reach.
+
 ### Mobile robots (`clear_desk_mobile`)
 
 Two robot types run the same controller:

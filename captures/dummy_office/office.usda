@@ -1,0 +1,334 @@
+#usda 1.0
+(
+    defaultPrim = "Room"
+    kilogramsPerUnit = 1
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Room" (
+    customData = {
+        dictionary capture = {
+            string id = "dummy-office-001"
+            string time = "2026-12-05T13:30:00+11:00"
+            string tool = "scripts/make_dummy_capture.py (synthetic stand-in for the image-to-scene pipeline)"
+        }
+        dictionary desk_eval = {
+            string schema = "desk-eval/scene@1"
+        }
+        double2[] floor_bounds = [(-0.5, -1.2), (5, -1.2), (5, 3.6), (-0.5, 3.6)]
+        dictionary scale_check = {
+            double measured_m = 0.2964
+            string reference = "A4 sheet, long edge"
+            double true_m = 0.297
+        }
+    }
+)
+{
+    def Cube "Floor" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+            dictionary semantic = {
+                string class = "floor"
+                double confidence = 0.95
+                string role = "floor"
+            }
+        }
+    )
+    {
+        color3f[] primvars:displayColor = [(0.75, 0.74, 0.72)]
+        double size = 1
+        matrix4d xformOp:transform = ( (5.5, 0, 0, 0), (0, 4.8, 0, 0), (0, 0, 0.02, 0), (2.25, 1.2, -0.01, 1) )
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+    }
+
+    def Xform "Desk" (
+        customData = {
+            dictionary semantic = {
+                string class = "desk"
+                double confidence = 0.99
+                string role = "support"
+            }
+        }
+    )
+    {
+        def Cube "Top" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            color3f[] primvars:displayColor = [(0.58, 0.44, 0.3)]
+            double size = 1
+            matrix4d xformOp:transform = ( (1.3694066410273282, 0.2910763671448614, 0, 0), (-0.1455381835724307, 0.6847033205136641, 0, 0), (0, 0, 0.03, 0), (2.1, 1.4, 0.725, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+
+        def Cube "Leg_0" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            color3f[] primvars:displayColor = [(0.22, 0.22, 0.24)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.03912590402935224, 0.008316467632710326, 0, 0), (-0.008316467632710326, 0.03912590402935224, 0, 0), (0, 0, 0.71, 0), (1.5265775667683545, 0.9714131207483147, 0.355, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+
+        def Cube "Leg_1" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            color3f[] primvars:displayColor = [(0.22, 0.22, 0.24)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.03912590402935224, 0.008316467632710326, 0, 0), (-0.008316467632710326, 0.03912590402935224, 0, 0), (0, 0, 0.71, 0), (1.4018305522776986, 1.558301681188598, 0.355, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+
+        def Cube "Leg_2" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            color3f[] primvars:displayColor = [(0.22, 0.22, 0.24)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.03912590402935224, 0.008316467632710326, 0, 0), (-0.008316467632710326, 0.03912590402935224, 0, 0), (0, 0, 0.71, 0), (2.7981694477223016, 1.241698318811402, 0.355, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+
+        def Cube "Leg_3" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            color3f[] primvars:displayColor = [(0.22, 0.22, 0.24)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.03912590402935224, 0.008316467632710326, 0, 0), (-0.008316467632710326, 0.03912590402935224, 0, 0), (0, 0, 0.71, 0), (2.6734224332316456, 1.8285868792516853, 0.355, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+    }
+
+    def Xform "Clutter"
+    {
+        def Xform "Laptop" (
+            customData = {
+                dictionary semantic = {
+                    string class = "laptop"
+                    double confidence = 0.91
+                    string instance = "laptop_0"
+                    string role = "clutter"
+                }
+            }
+        )
+        {
+            def Cube "Base" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                color3f[] primvars:displayColor = [(0.3, 0.32, 0.35)]
+                double size = 1
+                matrix4d xformOp:transform = ( (0.3130072322348179, 0.06653174106168261, 0, 0), (-0.045740571979906795, 0.2151924721614373, 0, 0), (0, 0, 0.018, 0), (2.236326555569183, 1.480094133659354, 0.749, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+
+            def Cube "Screen" (
+                prepend apiSchemas = ["PhysicsCollisionAPI"]
+            )
+            {
+                color3f[] primvars:displayColor = [(0.08, 0.1, 0.13)]
+                double size = 1
+                matrix4d xformOp:transform = ( (0.3130072322348178, 0.06653174106168294, 7.771561172376097e-18, 0), (-0.0014057909022381094, 0.006613726206300297, -0.0018117333157176441, 0), (-0.011300416109451617, 0.05316427787816146, 0.20284442352070434, 0), (2.2078060615245034, 1.6142725086791534, 0.8594222117603522, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+        }
+
+        def Cylinder "Mug" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "mug"
+                    double confidence = 0.88
+                    string instance = "mug_0"
+                    string role = "clutter"
+                }
+            }
+        )
+        {
+            uniform token axis = "Z"
+            double height = 0.1
+            color3f[] primvars:displayColor = [(0.85, 0.83, 0.78)]
+            double radius = 0.045
+            quatf xformOp:orient = (1, 0, 0, 0)
+            float3 xformOp:scale = (1, 1, 1)
+            double3 xformOp:translate = (2.5537288129278837, 1.6702409375336265, 0.79)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+        }
+
+        def Cube "Notebook" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "notebook"
+                    double confidence = 0.84
+                    string instance = "notebook_0"
+                    string role = "clutter"
+                }
+            }
+        )
+        {
+            color3f[] primvars:displayColor = [(0.9, 0.88, 0.8)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.1973354503650408, 0.07182423009839026, 0, 0), (-0.10157998256772335, 0.2790887083734149, 0, 0), (0, 0, 0.012, 0), (1.8263554631020624, 1.4849627413982929, 0.746, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+    }
+
+    def Xform "Objects"
+    {
+        def Cylinder "Can_0" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "can"
+                    double confidence = 0.9
+                    string instance = "can_0"
+                    string role = "target"
+                }
+            }
+        )
+        {
+            uniform token axis = "Z"
+            double height = 0.135
+            float physics:mass = 0.015
+            color3f[] primvars:displayColor = [(0.62, 0.66, 0.74)]
+            double radius = 0.0265
+            quatf xformOp:orient = (1, 0, 0, 0)
+            float3 xformOp:scale = (1, 1, 1)
+            double3 xformOp:translate = (1.7014159178333395, 1.1108102189852471, 0.8075)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+        }
+
+        def Cylinder "Can_1" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "can"
+                    double confidence = 0.87
+                    string instance = "can_1"
+                    string role = "target"
+                }
+            }
+        )
+        {
+            uniform token axis = "Z"
+            double height = 0.135
+            float physics:mass = 0.015
+            color3f[] primvars:displayColor = [(0.62, 0.66, 0.74)]
+            double radius = 0.0265
+            quatf xformOp:orient = (1, 0, 0, 0)
+            float3 xformOp:scale = (1, 1, 1)
+            double3 xformOp:translate = (2.0479258119065267, 1.1640163587567867, 0.8075)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+        }
+
+        def Cylinder "Can_2" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "can"
+                    double confidence = 0.8400000000000001
+                    string instance = "can_2"
+                    string role = "target"
+                }
+            }
+        )
+        {
+            uniform token axis = "Z"
+            double height = 0.122
+            float physics:mass = 0.015
+            color3f[] primvars:displayColor = [(0.62, 0.66, 0.74)]
+            double radius = 0.033
+            quatf xformOp:orient = (1, 0, 0, 0)
+            float3 xformOp:scale = (1, 1, 1)
+            double3 xformOp:translate = (2.548246096655395, 1.3112563420113739, 0.8009999999999999)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+        }
+
+        def Cylinder "Can_3" (
+            prepend apiSchemas = ["PhysicsCollisionAPI", "PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "can"
+                    double confidence = 0.81
+                    string instance = "can_3"
+                    string role = "target"
+                }
+            }
+        )
+        {
+            uniform token axis = "Z"
+            double height = 0.135
+            float physics:mass = 0.015
+            color3f[] primvars:displayColor = [(0.62, 0.66, 0.74)]
+            double radius = 0.0265
+            quatf xformOp:orient = (1, 0, 0, 0)
+            float3 xformOp:scale = (1, 1, 1)
+            double3 xformOp:translate = (2.645306222276732, 1.7203765346374167, 0.8075)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient", "xformOp:scale"]
+        }
+    }
+
+    def Xform "Obstacles"
+    {
+        def Cube "Chair" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "chair"
+                    double confidence = 0.86
+                    string instance = "chair_0"
+                    string role = "obstacle"
+                }
+            }
+        )
+        {
+            color3f[] primvars:displayColor = [(0.25, 0.3, 0.4)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.4392495305260112, 0.33099826273362654, 0, 0), (-0.33099826273362654, 0.4392495305260112, 0, 0), (0, 0, 0.9, 0), (0.9793847583615125, 1.6218591449715651, 0.45, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+
+        def Cube "Cabinet" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+            customData = {
+                dictionary semantic = {
+                    string class = "cabinet"
+                    double confidence = 0.93
+                    string instance = "cabinet_0"
+                    string role = "obstacle"
+                }
+            }
+        )
+        {
+            color3f[] primvars:displayColor = [(0.22, 0.22, 0.24)]
+            double size = 1
+            matrix4d xformOp:transform = ( (0.4401664203302127, 0.09356026086799117, 0, 0), (-0.12474701449065488, 0.5868885604402835, 0, 0), (0, 0, 0.72, 0), (3.359309710282949, 2.6900151369604446, 0.36, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+    }
+
+    def Xform "Visual"
+    {
+        def Cube "Rug" (
+            customData = {
+                dictionary semantic = {
+                    string class = "rug"
+                    double confidence = 0.8
+                    string role = "visual"
+                }
+            }
+        )
+        {
+            color3f[] primvars:displayColor = [(0.45, 0.2, 0.18)]
+            double size = 1
+            matrix4d xformOp:transform = ( (2.347554241761134, 0.4989880579626195, 0, 0), (-0.3742410434719647, 1.7606656813208508, 0, 0), (0, 0, 0.004, 0), (2.162373507245328, 1.1065557197798581, 0.002, 1) )
+            uniform token[] xformOpOrder = ["xformOp:transform"]
+        }
+    }
+}
+

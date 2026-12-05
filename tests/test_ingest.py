@@ -156,7 +156,36 @@ def test_clutter_helpers():
     safe = scenario.clutter_safe_hand_z(task, 0.135)
     assert safe == pytest.approx(0.956 + 0.05 + 0.135 - 0.03 + 0.10)
     assert scenario.clutter_safe_hand_z({"clutter": []}, 0.135) == -math.inf
+    # Path-aware: a carry that passes over the laptop must clear it; one well away from it need not.
+    assert scenario.clutter_safe_hand_z(task, 0.135, ((0.2, 0.2), (0.2, -0.7))) == pytest.approx(safe)
+    assert scenario.clutter_safe_hand_z(task, 0.135, ((-0.5, 0.2), (-0.5, -0.7))) == -math.inf
     seen = {}
     assert scenario.clutter_contacts(task, (0.2, -0.3, 1.05), [(0.0, 0.0, 0.8)], seen, 1.0, 0, "carry") == ["fingertips~laptop"]
     assert scenario.clutter_contacts(task, (0.2, -0.3, 1.5), [(0.0, 0.0, 0.8)], seen, 1.1, 0, "carry") == []
     assert seen["fingertips~laptop"]["phase"] == "carry"
+
+
+def test_dummy_capture_ingests_exactly(tmp_path):
+    """The synthetic stand-in for the image-to-scene pipeline: a labelled desk *group*, rotated 12 deg."""
+    import importlib.util
+
+    spec_ = importlib.util.spec_from_file_location("make_dummy_capture", "scripts/make_dummy_capture.py")
+    module = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(module)
+    capture = module.build(tmp_path / "office.usda")
+
+    result = ingest_capture(capture, robot="compact_franka", out_dir=tmp_path / "out")
+    assert result.warnings == []
+    assert result.spec.desk.size == pytest.approx((1.4, 0.7), abs=1e-3)
+    assert result.spec.desk.height == pytest.approx(0.74, abs=1e-6)
+    positions = [v for c in result.spec.cans for v in c.position]
+    assert positions == pytest.approx([-0.45, -0.2, -0.1, -0.22, 0.42, -0.18, 0.6, 0.2], abs=1e-3)
+    assert [c.radius for c in result.spec.cans] == pytest.approx([0.0265, 0.0265, 0.033, 0.0265], abs=1e-4)
+    assert sorted(b.name for b in result.spec.clutter) == ["laptop", "mug", "notebook"]
+    assert sorted(b.name for b in result.spec.obstacles) == ["cabinet", "chair"]
+    stage = Usd.Stage.Open(str(result.usd_path))
+    rug = stage.GetPrimAtPath("/Scene/Capture/Visual/Rug")
+    assert rug and not rug.HasAPI(UsdPhysics.CollisionAPI)
+
+    with pytest.raises(IngestError, match="outside its reach"):  # a 1.4 m desk is too long for a desk-side arm
+        ingest_capture(capture, out_dir=tmp_path / "pedestal")

@@ -49,11 +49,33 @@ CLUTTER_CLEARANCE_M = 0.05  # carried can's bottom clears the tallest clutter by
 HAND_MARGIN_M = 0.04  # hand / fingertip half-width for the clutter-contact proxy
 
 
-def clutter_safe_hand_z(task: dict, height: float) -> float:
-    """Lowest hand height that keeps a carried can of ``height`` above all clutter (-inf without clutter)."""
-    if not task["clutter"]:
+CLUTTER_PATH_MARGIN_M = 0.08  # can radius + hand half-width: how close a carry path may pass beside clutter
+
+
+def path_crosses_box(path, box: dict, margin: float = CLUTTER_PATH_MARGIN_M) -> bool:
+    """Whether the straight XY segment ``path = (a, b)`` passes within ``margin`` of the box's footprint."""
+    import math
+
+    (ax, ay), (bx, by) = path[0][:2], path[1][:2]
+    n = max(2, int(math.dist((ax, ay), (bx, by)) / 0.01) + 1)
+    lo, hi = box["min"], box["max"]
+    for k in range(n + 1):
+        x, y = ax + (bx - ax) * k / n, ay + (by - ay) * k / n
+        if lo[0] - margin <= x <= hi[0] + margin and lo[1] - margin <= y <= hi[1] + margin:
+            return True
+    return False
+
+
+def clutter_safe_hand_z(task: dict, height: float, path=None) -> float:
+    """Lowest hand height that keeps a carried can of ``height`` above clutter (-inf if none is in the way).
+
+    With ``path = (from_xy, to_xy)`` only clutter that the carry passes over (or beside) counts; without it,
+    all clutter does.
+    """
+    boxes = task["clutter"] if path is None else [b for b in task["clutter"] if path_crosses_box(path, b)]
+    if not boxes:
         return float("-inf")
-    top = max(box["max"][2] for box in task["clutter"])
+    top = max(box["max"][2] for box in boxes)
     return top + CLUTTER_CLEARANCE_M + height - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
 
 
@@ -470,10 +492,15 @@ def clear_desk(
                     elif phase == "descend":
                         target = [can_pos[0], can_pos[1], grip_hand_z]
                     elif phase == "lift":
-                        lift_z = max(desk_top + height + HAND_TO_FINGERTIP_M + CLEARANCE_M, clutter_safe_hand_z(task, height))
+                        carry_path = (record["grasp_xy"], drop_point(i, goal_min, goal_max, drop_pattern))
+                        lift_z = max(
+                            desk_top + height + HAND_TO_FINGERTIP_M + CLEARANCE_M,
+                            clutter_safe_hand_z(task, height, carry_path),
+                        )
                         target = [record["grasp_xy"][0], record["grasp_xy"][1], lift_z]
                     elif phase == "carry":
-                        carry_hand_z = max(release_hand_z, clutter_safe_hand_z(task, height))
+                        carry_path = (record["grasp_xy"], drop_point(i, goal_min, goal_max, drop_pattern))
+                        carry_hand_z = max(release_hand_z, clutter_safe_hand_z(task, height, carry_path))
                         target = [*drop_point(i, goal_min, goal_max, drop_pattern), carry_hand_z]
                     elif phase in ("lower", "release"):
                         target = [*drop_point(i, goal_min, goal_max, drop_pattern), release_hand_z]
@@ -916,6 +943,33 @@ def build_compact_franka(stage, path: str = "/World/robot") -> None:
     mount.CreateLocalPos1Attr().Set(Gf.Vec3f(0, 0, 0))
 
 
+def anchor_robot(stage, root_path: str, xy) -> bool:
+    """Spawn the mobile robot at ``xy`` instead of the world origin (which is the desk centre).
+
+    Finds the joint that pins the articulation to the world (no body0), moves its world-side anchor to ``xy``
+    and translates the robot prim there too, so the first physics step does not start inside the desk.
+    Base joint positions then count from ``xy``. Returns False (robot stays at the origin) if no such joint.
+    """
+    from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+    anchors = []
+    for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path)):
+        if prim.IsA(UsdPhysics.Joint):
+            joint = UsdPhysics.Joint(prim)
+            if not joint.GetBody0Rel().GetTargets() and joint.GetBody1Rel().GetTargets():
+                anchors.append(joint)
+    if len(anchors) != 1:
+        return False
+    joint = anchors[0]
+    pos = joint.GetLocalPos0Attr().Get() or Gf.Vec3f(0, 0, 0)
+    joint.GetLocalPos0Attr().Set(Gf.Vec3f(pos[0] + float(xy[0]), pos[1] + float(xy[1]), pos[2]))
+    xformable = UsdGeom.Xformable(stage.GetPrimAtPath(root_path))
+    ops = {op.GetOpName(): op for op in xformable.GetOrderedXformOps()}
+    translate = ops.get("xformOp:translate") or xformable.AddTranslateOp()
+    translate.Set(Gf.Vec3d(float(xy[0]), float(xy[1]), 0.0))
+    return True
+
+
 @antioch.scenario(
     tags=["desk-eval", "mobile"],
     config=antioch.SimulationConfig(physics_dt=1 / 60, render_dt=1 / 60),
@@ -963,7 +1017,7 @@ def clear_desk_mobile(
             dx, dy = rng.uniform(-xy_jitter_m, xy_jitter_m, size=2)
             op.Set(Gf.Vec3d(x + dx, y + dy, z))
 
-    # The robot sits at the world origin; its pose lives entirely in the three virtual base joints.
+    # The robot's pose lives in three virtual base joints, counted from where it is anchored (its start).
     if task["robot_type"] == "compact_franka":
         build_compact_franka(stage, "/World/robot")
         hand_path = "/World/robot/arm/panda_hand"
@@ -972,6 +1026,9 @@ def clear_desk_mobile(
             get_assets_root_path() + RIDGEBACK_FRANKA_USD
         )
         hand_path = "/World/robot/panda_hand"
+    anchored = anchor_robot(stage, "/World/robot", task["mount"][:2])
+    run.add_result("robot_spawned_at_start", anchored)
+    base_offset = np.array([task["mount"][0], task["mount"][1], 0.0]) if anchored else np.zeros(3)
     robot = Articulation("/World/robot")
     hand = RigidPrim(hand_path)
     cans = RigidPrim(paths=task["targets"])
@@ -993,7 +1050,7 @@ def clear_desk_mobile(
     robot.set_dof_gains(stiffnesses=[FINGER_STIFFNESS] * 2, dampings=[FINGER_DAMPING] * 2, dof_indices=finger_idx)
     robot.set_dof_max_efforts([FINGER_MAX_FORCE] * 2, dof_indices=finger_idx)
     start = np.array([task["mount"][0], task["mount"][1], task["mount_yaw"]])
-    robot.set_dof_positions(start, dof_indices=base_idx)
+    robot.set_dof_positions(start - base_offset, dof_indices=base_idx)
     robot.set_dof_positions([0.012, -0.568, 0.0, -2.811, 0.0, 3.037, 0.741], dof_indices=arm_idx)  # Franka home
     robot.set_dof_position_targets([0.012, -0.568, 0.0, -2.811, 0.0, 3.037, 0.741], dof_indices=arm_idx)
     base_target = start.copy()
@@ -1066,16 +1123,17 @@ def clear_desk_mobile(
 
     def advance(phase: str, index: int, arm_targets=None) -> None:
         nonlocal step, last_phase, video, min_desk_gap, min_obstacle_gap
-        robot.set_dof_position_targets(base_target, dof_indices=base_idx)
+        robot.set_dof_position_targets(base_target - base_offset, dof_indices=base_idx)
         robot.set_dof_position_targets(np.asarray(fingers), dof_indices=finger_idx)
         if arm_targets is not None:
             robot.set_dof_position_targets(arm_targets, dof_indices=arm_idx)
         world.step(render=True)
         step += 1
         q = robot.get_dof_positions().numpy()[0]
-        min_desk_gap = min(min_desk_gap, footprint_gap(q[base_idx][:2], float(q[base_idx][2]), desk_rect, geom))
+        base_world = q[base_idx] + base_offset
+        min_desk_gap = min(min_desk_gap, footprint_gap(base_world[:2], float(base_world[2]), desk_rect, geom))
         for rect in floor_obstacles:
-            min_obstacle_gap = min(min_obstacle_gap, footprint_gap(q[base_idx][:2], float(q[base_idx][2]), rect, geom))
+            min_obstacle_gap = min(min_obstacle_gap, footprint_gap(base_world[:2], float(base_world[2]), rect, geom))
         if (phase, index) != last_phase:
             logger.value("task/phase", rr.TextLog(f"can {index}: {phase}" if index >= 0 else phase))
             last_phase = (phase, index)
@@ -1103,7 +1161,7 @@ def clear_desk_mobile(
                 logger.scalar(f"cans/can_{j}", float(pos[2]))
             for axis, value in zip("xyz", hand_pos, strict=True):
                 logger.scalar(f"hand/{axis}", float(value))
-            for axis, value in zip(("x", "y", "yaw"), q[base_idx], strict=True):
+            for axis, value in zip(("x", "y", "yaw"), base_world, strict=True):
                 logger.scalar(f"base/{axis}", float(value))
             logger.scalar("gripper/opening_m", float(q[finger_idx].sum()))
             if frame is not None:
@@ -1113,7 +1171,7 @@ def clear_desk_mobile(
                     "t": round(step / 60, 3),
                     "can": index,
                     "phase": phase,
-                    "base": q[base_idx].round(4).tolist(),
+                    "base": base_world.round(4).tolist(),
                     "hand": hand_pos.round(4).tolist(),
                     "cans": positions.round(4).tolist(),
                 }
@@ -1150,7 +1208,9 @@ def clear_desk_mobile(
         here = tuple(base_target[:2])
         path, ok = plan_route(here, pre, obstacles)
         if not ok:
-            route_failures.append({"can": index, "phase": phase, "from": [round(v, 3) for v in here], "to": list(pre)})
+            route_failures.append(
+                {"can": index, "phase": phase, "from": [round(float(v), 3) for v in here], "to": [round(float(v), 3) for v in pre]}
+            )
         drive([*path, pose], yaw_goal, phase, index)
 
     def arm_to(position, steps: int, phase: str, index: int) -> float:
@@ -1178,10 +1238,7 @@ def clear_desk_mobile(
         reach = geom.arm_forward + STOW_FORWARD_M
         return [base_target[0] + math.cos(yaw) * reach, base_target[1] + math.sin(yaw) * reach, height_z]
 
-    carry_z = max(
-        desk_top + max(task["target_heights"]) + HAND_TO_FINGERTIP_M + CLEARANCE_M,
-        clutter_safe_hand_z(task, max(task["target_heights"])),
-    )
+    carry_z = desk_top + max(task["target_heights"]) + HAND_TO_FINGERTIP_M + CLEARANCE_M
     try:
         fingers = FINGERS_OPEN
         arm_to(stow_point(carry_z), 90, "stow", -1)
@@ -1192,6 +1249,10 @@ def clear_desk_mobile(
             pre, pose, yaw, edge = desk_approach(positions[i][:2], desk_rect, geom)
             record["desk_edge"] = edge
             route_to(pre, pose, yaw, "drive_to_desk", i)
+            # Lift and stow high enough to clear any clutter between the can and the stow point.
+            can_xy = tuple(can_poses()[0][i][:2])
+            can_carry_z = max(carry_z, clutter_safe_hand_z(task, height, (can_xy, stow_point(carry_z)[:2])))
+            record["carry_hand_z_m"] = round(float(can_carry_z), 4)
             max_z = float(start_positions[i][2])
             for phase, budget in MOBILE_PHASES:
                 positions, orientations = can_poses()
@@ -1206,8 +1267,8 @@ def clear_desk_mobile(
                 target = {
                     "above": [can_pos[0], can_pos[1], grip_hand_z + CLEARANCE_M],
                     "descend": [can_pos[0], can_pos[1], grip_hand_z],
-                    "lift": [can_pos[0], can_pos[1], carry_z],
-                    "stow": stow_point(carry_z),
+                    "lift": [can_pos[0], can_pos[1], can_carry_z],
+                    "stow": stow_point(can_carry_z),
                 }[phase]
                 err = arm_to(target, budget, phase, i)
                 if phase == "descend":
@@ -1354,8 +1415,6 @@ def clear_desk_mobile(
 
 @antioch.scenario(
     tags=["scene-check"],
-    # Physics steps without rendering, so keep the viewport rendering for the final stills; without it the
-    # Replicator capture stalls for minutes ("renderer failed to advance"), as in the starter's workcell check.
     config=antioch.SimulationConfig(physics_dt=1 / 120, render_dt=1 / 60, viewport_updates=True),
 )
 def scene_check(
@@ -1430,9 +1489,11 @@ def scene_check(
                 )
             )
     world.reset()
+    # Render while settling, as the robot scenarios do: on a fresh session a renderer that has never produced
+    # a frame makes the final Replicator capture stall for minutes ("renderer failed to advance").
     for _ in range(int(settle_s * 120)):
         run.raise_if_cancelled()
-        world.step(render=False)
+        world.step(render=True)
 
     probe_z = [float(p.get_world_pose()[0][2]) for p in probes]
     probe_err = [abs(z - (desk_top + 0.02)) for z in probe_z]
