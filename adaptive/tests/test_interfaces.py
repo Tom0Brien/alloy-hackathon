@@ -1,0 +1,112 @@
+"""Read-only integration tests against fetched team branches. No simulator or network calls."""
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from adaptive.adapters.feedback import join_team_results, normalise_feedback
+from adaptive.adapters.scene import team_reader
+
+
+PIPELINE = "origin/pipeline/simple-desk-eval"
+CAPTURE = "origin/feature/scene-variations"
+USD = importlib.util.find_spec("pxr") is not None
+
+
+def files(ref, directory):
+    return subprocess.check_output(["git", "ls-tree", "-r", "--name-only", ref, directory], text=True).splitlines()
+
+
+def extract(ref, name, folder):
+    path = folder / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(subprocess.check_output(["git", "show", f"{ref}:{name}"]))
+    return path
+
+
+def generate(*args):
+    return subprocess.run([sys.executable, "-B", "-m", "adaptive", *map(str,args)], capture_output=True,
+                          text=True, check=True)
+
+
+class InterfaceTest(unittest.TestCase):
+    def test_all_current_pipeline_examples(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for filename in files(PIPELINE, "pipeline"):
+                if filename.endswith(".py"):
+                    extract(PIPELINE, filename, root)
+            spec = root/"pipeline/spec.py"
+            reader = team_reader(spec)
+            examples = [p for p in files(PIPELINE, "specs") if p.endswith(".json")]
+            self.assertTrue(examples)
+            for name in examples:
+                with self.subTest(name=name):
+                    path = extract(PIPELINE, name, root)
+                    out = root / path.stem
+                    generate(path,out,"--team-spec",spec,"--count",12,"--offline",*(["--also-usda"] if USD else []))
+                    batch = json.loads((out/"batch.json").read_text())
+                    for row in batch["environments"]:
+                        raw = json.loads((out/(row["environment_id"]+".json")).read_text())
+                        self.assertEqual(reader(raw).scenario, reader(json.loads(path.read_text())).scenario)
+                        if USD:
+                            from pxr import Usd
+                            stage = Usd.Stage.Open(str(out/(row["environment_id"]+".usda")))
+                            self.assertEqual(stage.GetDefaultPrim().GetName(), "Scene")
+                    if USD:
+                        row = batch["environments"][1]
+                        summary = dict(scene_version=row["scene_version"], scene_asset=row["scene_asset"],
+                                       runs=[dict(outcome="passed",results=dict(cans_cleared=3,cans_total=3))])
+                        result, = join_team_results(batch, normalise_feedback(summary))
+                        self.assertEqual(result["environment_id"], row["environment_id"])
+
+    @unittest.skipUnless(USD, "optional OpenUSD bindings required")
+    def test_real_capture_overlay(self):
+        from pxr import Usd
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = extract(CAPTURE, "examples/workspace.usda", root)
+            out = root/"capture"
+            generate(source,out,"--count",12,"--offline","--task","Investigate transfer past the laptop")
+            original = Usd.Stage.Open(str(source))
+            batch = json.loads((out/"batch.json").read_text())
+            for row in batch["environments"]:
+                changed = Usd.Stage.Open(str(out/(row["environment_id"]+".usda")))
+                deltas = []
+                for name in ("Desktop","LaptopBase","LaptopScreen"):
+                    path = "/Workspace/" + name
+                    a,b = [s.GetPrimAtPath(path).GetAttribute("xformOp:transform").Get() for s in (original,changed)]
+                    self.assertEqual(a.ExtractRotationMatrix(), b.ExtractRotationMatrix())
+                    delta = b.ExtractTranslation() - a.ExtractTranslation()
+                    self.assertAlmostEqual(delta[2],0)
+                    if name == "Desktop":
+                        self.assertEqual(a,b)
+                    else:
+                        deltas.append(delta)
+                self.assertLess((deltas[0]-deltas[1]).GetLength(),1e-12)
+                if row["changes"]:
+                    self.assertGreater(deltas[0].GetLength(),0)
+
+    def test_cli_fixture_loop(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = Path(__file__).parents[1]/"examples/inspection.json"
+            common = ["--offline","--count",100,"--policy-version","fixture-v1"]
+            generate(source,root/"first",*common)
+            batch = json.loads((root/"first/batch.json").read_text())
+            rows = [dict(environment_id=r["environment_id"],status="completed",success=(r["parameter"] or 0)>0,
+                         policy_version="fixture-v1") for r in batch["environments"]]
+            feedback = root/"labelled-synthetic-feedback.json"
+            feedback.write_text(json.dumps(rows))
+            generate(source,root/"second",*common,"--previous",root/"first/batch.json","--feedback",feedback)
+            second = json.loads((root/"second/batch.json").read_text())
+            self.assertTrue(second["findings"])
+            self.assertNotEqual(batch["environments"],second["environments"])
+            self.assertEqual(second["previous_condition_report"]["representative_held_out"],{})
+            with self.assertRaises(subprocess.CalledProcessError):
+                generate(source,root/"bad",*common,"--previous",root/"first/batch.json","--feedback",feedback,
+                         "--policy-version","changed")

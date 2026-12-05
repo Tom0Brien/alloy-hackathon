@@ -1,0 +1,54 @@
+# Adaptive evaluation
+
+The generator varies one declared factor per environment, always from the trusted baseline. Each batch directory contains full realised scene files and a `batch.json` manifest with IDs, seed, edits, measured features, recipes, designer provenance and rejection counts. A new directory prevents an existing batch being overwritten. The manifest is written last.
+
+## Run a local feedback loop
+
+From the repository root, use Python 3.12. These commands use synthetic inspection outcomes and the offline designer.
+
+```sh
+python -m adaptive adaptive/examples/inspection.json batch1 --offline --policy-version fixture-v1 --count 200 --seed 18
+python adaptive/examples/fixture_feedback.py batch1/batch.json fixture-feedback.json
+python -m adaptive adaptive/examples/inspection.json batch2 --offline --policy-version fixture-v1 --count 200 --seed 18 --previous batch1/batch.json --feedback fixture-feedback.json
+```
+
+Inspect `batch2/batch.json` for the measured low-success bands, observations per half, revised sampling weights and `previous_condition_report`. The fixed seed makes the sampling difference reproducible. For further rounds pass the immediately preceding manifest and its trial results.
+
+With `OPENAI_API_KEY` set, omit `--offline` to invoke the OpenAI API once before sampling. `OPENAI_MODEL` overrides the default. The request contains normalised entities, task, capabilities, scene context, relationships and aggregate observations. An absent key, invalid recipe or API failure selects the labelled deterministic designer. It uses declared capabilities and role words from the task. Both designers obey the same bounds.
+
+## Teammate handoff
+
+| Source | Input and output |
+| --- | --- |
+| Pipeline SceneSpec JSON | Pass `--team-spec /path/to/current/pipeline/spec.py` from the trusted pipeline checkout. The adapter calls its current loader for baseline defaults and validates every realised scene. It preserves the pedestal or mobile configuration, bin surface and unrelated JSON fields. Target XY offsets use the simulator's existing ±5 cm jitter envelope. A target can opt into mass changes by supplying an explicit `editable_mass_scale` multiplier range around one. |
+| Pipeline USDA | Add `--also-usda` to build the JSON variations locally with the teammate's current USD builder. The manifest records the asset name and content version for matching returned summaries. This path and the capture path require the optional `usd-core` bindings. |
+| Captured workspace USDA | Pass the capture team's `examples/workspace.usda` and a `--task`. The adapter reads the self-contained, metre/Z-up desktop and laptop geometry. It translates both laptop prims together inside the measured desktop bounds, preserves the hinge and emits standalone USDA. The capture has no robot mount, manipulation target or goal. The downstream team supplies those and frame alignment for a robot rollout. Unsupported layouts require an adapter update. |
+| Other JSON scenes | See `examples/inspection.json`. Entity IDs, roles, XY positions, full footprint sizes, support links, numeric properties, task, relationships and context are optional. Each editable factor declares its entity, operation, axis or property and allowed range. Placement validation uses axis-aligned rectangles on a shared support. Missing occupancy measurements block translation. Unknown metadata survives projection. |
+
+For example, with the pipeline checkout alongside this repository:
+
+```sh
+python -m adaptive ../pipeline-checkout/specs/mobile_desk.json mobile-eval --team-spec ../pipeline-checkout/pipeline/spec.py --also-usda --task "Clear all targets into the floor bin" --policy-version controller-v1
+```
+
+Use the exported JSON with the team's usual pipeline or load the matching generated USDA. Keep the downstream policy, drop pattern and other controller settings fixed. Set simulator-side XY jitter to zero so the tested poses match the manifest. The module only writes local files.
+
+## Feedback and interpretation
+
+Supply a JSON list of trial records or pipeline summary objects. A canonical record can look like this:
+
+```json
+{"environment_id":"env-...","policy_version":"controller-v1","status":"completed","success":false,"feasibility":"unknown","reasons":["dropped"],"metrics":{}}
+```
+
+A pipeline summary can carry `environment_id` at the top level or on each run. When the manifest contains USD versions, a unique asset name/version pair also resolves the environment. Repeated controls can share a version and need an explicit environment ID. Unmatched results are counted in the intake totals and excluded from discovery. Errors, incomplete verdicts and simulator-side jitter leave success unknown. Downstream feasibility is optional. An explicit infeasible environment is counted separately, and a failure with unknown feasibility retains unknown attribution.
+
+The default cohort is `adaptive_stress`. Independently sampled, reserved trials can supply `cohort: "representative_held_out"` and a `condition` label. Their attempt-level success rates appear separately and never influence recipes. The caller establishes their sampling provenance. Baseline controls remain part of the stress batch. With no held-out records the corresponding report is empty. Known policy or controller changes are rejected; absent versions limit verification.
+
+Each factor needs six distinct environments with usable outcomes before the two-half comparison. A success-rate difference above 24 percentage points selects a candidate feature band. The manifest records both rates and denominators. These are exploratory associations. Ten percent of slots (rounded up) keep the baseline. For a focused factor, 65 percent of draws target its observed weakness band and the rest explore. If every observed trial for a factor fails, the next recipe narrows toward the baseline. Sample-level stress rates describe the conditions tested.
+
+## Tests and sources
+
+`python -m unittest discover -s adaptive/tests -v` runs the core tests and checks current fetched teammate refs. With OpenUSD installed it also reopens the generated assets. Integration tests use temporary directories and read Git objects without switching branches.
+
+The implementation uses original code. WEDGE informs the minimum-coverage and outcome-contrast checks, GenManip informs the entity/role/relationship representation, and DrEureka informs model-proposed randomisation ranges constrained by empirical results. All three repository root licences are MIT. [WEDGE discovery](https://github.com/zhangyuejoslin/WEDGE/blob/main/weakness_discovery/discover.py) · [WEDGE gates](https://github.com/zhangyuejoslin/WEDGE/blob/main/weakness_discovery/gates.py) · [GenManip](https://github.com/InternRobotics/GenManip) · [DrEureka](https://github.com/eureka-research/DrEureka)

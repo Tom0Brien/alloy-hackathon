@@ -1,0 +1,14 @@
+{
+  "fixture": "synthetic geometry for local pipeline tests",
+  "task": "Inspect a marker past a movable occluder in a corridor.",
+  "entities": {
+    "corridor": {"role": "support", "xy": [0, 0], "size": [8, 4]},
+    "panel": {"role": "occluder", "xy": [1, 0.5], "size": [0.25, 0.9], "support": "corridor"},
+    "marker": {"role": "inspection target", "xy": [2, 0], "size": [0.1, 0.1], "support": "corridor"}
+  },
+  "relationships": [["panel", "near", "marker"]],
+  "capabilities": {
+    "panel.lateral": {"entity": "panel", "op": "translate", "axis": 1, "range": [-1.5, 1.0]},
+    "panel.longitudinal": {"entity": "panel", "op": "translate", "axis": 0, "range": [-1.0, 1.5]}
+  }
+}
