@@ -118,7 +118,8 @@ class SceneAdapter:
         path.write_text(json.dumps(self.project(changes), indent=2, allow_nan=False), encoding="utf-8")
 
     def validate(self, changes):
-        raw = self.project(changes)
+        # Validate the adapter's geometry model, including when the output has different units.
+        raw = SceneAdapter.project(self, changes)
         if raw.get("constraints") or any(e.get("constraints") for e in self.scene.entities.values()):
             raise ValueError("explicit constraints require an adapter that implements them")
         if self.team:

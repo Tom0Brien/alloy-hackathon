@@ -34,6 +34,33 @@ def generate(*args):
 
 
 class InterfaceTest(unittest.TestCase):
+    @unittest.skipUnless(USD, "optional OpenUSD bindings required")
+    def test_detected_object_json_and_usda(self):
+        # Synthetic detector response and the upstream objectScene() export of that response.
+        from pxr import Usd
+        part = dict(name="probe", shape="cylinder", width=5, depth=5, height=12,
+                    x=20, y=35, z=6, yaw=15, tilt=0)
+        data = dict(desk_width_cm=80, desk_depth_cm=120, objects=[part], capture_id="fixture")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            json_input = root / "input.json"
+            json_input.write_text(json.dumps(data))
+            usd_input = Path(__file__).parent / "fixtures/detected-cylinder.usda"
+            generate(json_input, root/"json", "--offline", "--count", 8)
+            generate(usd_input, root/"usd", "--offline", "--count", 8)
+            def rows(folder):
+                return json.loads((root/folder/"batch.json").read_text())["environments"]
+            for a,b in zip(rows("json"), rows("usd"), strict=True):
+                raw = json.loads((root/"json"/(a["environment_id"]+".json")).read_text())
+                self.assertEqual(raw["capture_id"], "fixture")
+                obj = raw["objects"][0]
+                stage = Usd.Stage.Open(str(root/"usd"/(b["environment_id"]+".usda")))
+                prim = stage.GetPrimAtPath("/Workspace/Object_1_probe")
+                pos = prim.GetAttribute("xformOp:translate").Get()
+                for key, v in zip(("x","y","z"), pos, strict=True):
+                    self.assertAlmostEqual(obj[key]/100, v)
+                self.assertEqual(obj["yaw"], prim.GetAttribute("xformOp:rotateZ").Get())
+
     def test_all_current_pipeline_examples(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

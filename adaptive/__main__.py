@@ -7,6 +7,7 @@ from pathlib import Path
 from adaptive.adapters.feedback import join_team_results, normalise_feedback
 from adaptive.adapters.scene import SceneAdapter, export_batch, team_reader, team_usda_writer
 from adaptive.adapters.usda import CaptureAdapter
+from adaptive.adapters.capture import DetectionAdapter
 from adaptive.core import discover, generate_batch
 from adaptive.designer import propose_variations
 from adaptive.report import summarise
@@ -33,8 +34,12 @@ def main():
     if Path(args.scene).suffix.lower() == ".usda":
         adapter = CaptureAdapter(Path(args.scene), args.task)
     else:
-        adapter = SceneAdapter(read(args.scene), reader=team_reader(args.team_spec) if args.team_spec else None,
-                               task=args.task)
+        raw = read(args.scene)
+        if "objects" in raw and "desk_width_cm" in raw:
+            adapter = DetectionAdapter(raw, args.task)
+        else:
+            adapter = SceneAdapter(raw, reader=team_reader(args.team_spec) if args.team_spec else None,
+                                   task=args.task)
     if bool(args.previous) != bool(args.feedback):
         parser.error("--previous and --feedback must be supplied together")
     previous, findings, audit, report = None, {}, {}, {}
