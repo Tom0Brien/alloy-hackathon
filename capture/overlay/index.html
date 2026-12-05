@@ -20,6 +20,8 @@ button{background:#255d4e;color:#fff;border:0;padding:8px 12px;border-radius:6px
 <div id="frames" aria-label="Video frames used for reconstruction"></div></section>
 <aside><h2>Capture</h2><label>Walkaround video or photo<input id="source" type="file" accept="video/*,image/*"></label>
 <div class="numbers"><label>Desk width (cm)<input id="width" type="number" placeholder="Auto" min=".1" step="any"></label><label>Depth (cm)<input id="depth" type="number" placeholder="Auto" min=".1" step="any"></label></div>
+<details><summary>ArUco board settings</summary><p>Lay the 6 × 4 board flat on the desk. Include the desk rim, objects and markers together in a high view.</p>
+<label>Adjacent marker center spacing (mm)<input id="pitch" type="number" value="65" min="1" max="500" step="any" required></label></details>
 <button id="generate" disabled>Generate 3D scene</button><p id="status" role="status"></p>
 <div id="edit" hidden><h2>Object placement</h2><label>Selected object<select id="selected"></select></label>
 <div class="numbers"><label>X (cm)<input id="x" type="number" step="any"></label><label>Y (cm)<input id="y" type="number" step="any"></label></div>

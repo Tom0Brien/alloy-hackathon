@@ -73,10 +73,14 @@ The prototype fits rectangular geometry using a planar perspective transform. Us
 From the repository root, set `OPENAI_API_KEY` in your local `.env` file and start the editor:
 
 ```sh
-uv run --with pillow --with numpy python capture/overlay_server.py
+uv run --python 3.12 capture/overlay_server.py
 ```
 
-Open [the local 3D editor](http://127.0.0.1:8766/), select a walkaround video, and click **Generate 3D scene**. You can enter measured desk dimensions before generating. The editor sends up to six sampled frames together in one vision request. Drag objects on the desk, drag the background to orbit, or use **Top view** for placement. Scene edits and validation run locally.
+Open [the local 3D editor](http://127.0.0.1:8766/), select a walkaround video, and click **Generate 3D scene**. You can enter measured desk dimensions before generating. The editor sends up to six sampled frames together in one vision request. For marker-based placement, lay the printed 6 × 4 ArUco board (DICT_4X4_50, IDs 0–23 in row order) flat on the tabletop and keep it stationary throughout the walkaround. Capture a high view with the desk outline, object bases and at least six readable markers spread across rows and columns. The default spacing between neighboring marker centers is 65 mm. If your print was resized, enter its measured spacing under **ArUco board settings**.
+
+OpenCV scans the sampled video frames locally and prioritizes views with readable markers. The single vision request identifies the objects and their image landmarks. The editor rectifies marked views to a common overhead map. For a round desk it looks for the same circular rim in multiple views. For laptops, bottles and mice it also intersects locally detected silhouettes across views to locate the footprint. A higher slice of the laptop identifies the display side of the hinge. The first silhouette run downloads YOLO11s-seg weights (about 21 MB) to the local cache. The editor reports which placements used the board. Heights, obscured objects and shapes are still estimated. Videos without a usable board retain the vision-only workflow.
+
+Drag objects on the desk, drag the background to orbit, or use **Top view** for placement. Scene edits and validation run locally.
 
 **Download USD scene** saves the edited poses and attachments. An overhang shows a warning and allows export. Intersecting solids or separated attachment surfaces block export until you adjust the placement.
 

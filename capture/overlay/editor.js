@@ -17,6 +17,7 @@ function clearScene(){
 el('source').onchange=async()=>{
   const version=++capture;
   controller?.abort(); controller=new AbortController();
+  const signal=controller.signal;
   clearScene();images=[];el('frames').replaceChildren();el('generate').disabled=true;
   if(mediaUrl)URL.revokeObjectURL(mediaUrl);
   const file=el('source').files[0];if(!file)return;
@@ -25,10 +26,24 @@ el('source').onchange=async()=>{
     let views;
     if(file.type.startsWith('video/') || /\.(mov|mp4|webm)$/i.test(file.name)){
       el('status').textContent='Sampling the walkaround…';
-      const sample=await extractViews(mediaUrl,controller.signal);
-      // Include the closing viewpoint as well as the sharp, distinct samples across the clip.
-      const last=sample.candidates.at(-1);
-      views=[...sample.chosen.filter(v=>v.time!==last.time),last];
+      const sample=await extractViews(mediaUrl,signal);
+      if(version!==capture)return;
+      el('status').textContent='Looking for the ArUco board in the sampled frames…';
+      const ranked=[];
+      for(let i=0;i<sample.candidates.length;i+=5){
+        const batch=sample.candidates.slice(i,i+5);
+        const {scores}=await post('/marker-frames',{images:batch.map(v=>v.image)},signal);
+        scores.forEach((score,j)=>{if(score>0)ranked.push({...batch[j],score});});
+      }
+      ranked.sort((a,b)=>b.score-a.score);
+      // Keep a second marked viewpoint separated in time when available.
+      const first=ranked[0], span=sample.candidates.at(-1).time-sample.candidates[0].time;
+      const second=first && ranked.find(v=>Math.abs(v.time-first.time)>span*.15);
+      const third=second && ranked.find(v=>Math.min(Math.abs(v.time-first.time),
+        Math.abs(v.time-second.time))>span*.15);
+      const priority=[first,second,third,...sample.chosen,sample.candidates.at(-1)].filter(Boolean);
+      views=priority.filter((v,i)=>priority.findIndex(other=>other.time===v.time)===i)
+                    .slice(0,6).sort((a,b)=>a.time-b.time);
     }else{
       const img=new Image(); img.src=mediaUrl; await img.decode();
       const thumb=document.createElement('canvas'),scale=Math.min(1,1280/Math.max(img.width,img.height));
@@ -80,16 +95,26 @@ el('generate').onclick=async()=>{
   for(const [id,key] of [['width','desk_width_cm'],['depth','desk_depth_cm']]){
     if(!el(id).reportValidity())return;if(el(id).value!=='')reference[key]=el(id).valueAsNumber;
   }
+  if(!el('pitch').reportValidity())return;
   const version=capture;
   el('generate').disabled=true;el('status').textContent='Reconstructing the scene from '+images.length+' view(s)…';
   try{
-    const result=await post('/generate',{images,reference},controller.signal);
+    const result=await post('/generate',{images,reference,pitch_mm:el('pitch').valueAsNumber},controller.signal);
     if(version!==capture)return;
     clearScene();scene=result.scene;groups=groupParts(scene);viewport.bind(scene,result.meshes);
     el('selected').replaceChildren(...Array.from(groups.keys(),n=>new Option(n,n)));
     el('edit').hidden=el('tools').hidden=false;el('empty').hidden=true;
     choose(groups.keys().next().value);finishCheck(result);
     el('status').textContent='Generated a '+scene.desk_width_cm+' × '+scene.desk_depth_cm+' cm tabletop from '+images.length+' view(s).';
+    const cal=result.calibration;
+    el('status').textContent+=' '+(cal.frames.length
+      ? 'ArUco detected in '+cal.frames.length+' view(s).'
+      : cal.detected ? 'Markers seen, but no reliable tabletop plane. Lay the sheet flat and show more of the grid.'
+                     : 'No ArUco markers detected.');
+    if(cal.rim_measured)el('status').textContent+=' Circular rim measured across views.';
+    if(cal.silhouettes?.length)el('status').textContent+=' Silhouettes matched: '+cal.silhouettes.join(', ')+'.';
+    if(cal.positioned.length)el('status').textContent+=' Board-based placement: '+cal.positioned.join(', ')+'.';
+    if(cal.estimated.length)el('status').textContent+=' Vision-only placement: '+cal.estimated.join(', ')+'.';
   }catch(e){if(version===capture)el('status').textContent=e.message;}
   finally{if(version===capture)el('generate').disabled=false;}
 };
