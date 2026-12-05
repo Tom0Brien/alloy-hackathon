@@ -1,6 +1,19 @@
 """Read canonical records or team summary.json wrapped with an explicit environment ID."""
 
 
+import math
+
+
+def violated_bound(witness):
+    value, bound = witness.get("value"), witness.get("bound")
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in (value, bound)):
+        return False
+    if not isinstance(witness.get("unit"), str) or not witness["unit"].strip():
+        return False
+    relation = witness.get("required_relation")
+    return (relation == "<=" and value > bound) or (relation == ">=" and value < bound)
+
+
 def assess_evidence(row):
     """Consume owner attestations. A reason string or a planner diagnostic is never a witness."""
     row["feasibility"] = "unknown"
@@ -18,11 +31,12 @@ def assess_evidence(row):
             issues.append("missing witness source or complete task scope")
             continue
         if (witness.get("kind") == "reference_execution" and witness.get("status") == "completed"
-                and witness.get("success") is True and witness.get("run_id")
+                and witness.get("success") is True and witness.get("equivalent_setup") is True and witness.get("run_id")
                 and witness["run_id"] != row.get("run_id")):
             accepted.append("feasible")
         elif (witness.get("kind") == "necessary_constraint" and witness.get("constraint_id")
-              and witness.get("violated") is True and witness.get("method") in {"measurement", "analytic_bound"}):
+              and witness.get("violated") is True and witness.get("method") in {"measurement", "analytic_bound"}
+              and violated_bound(witness)):
             accepted.append("infeasible")
         else:
             issues.append("no completed reference or independently violated necessary constraint")
@@ -41,6 +55,8 @@ def outcome_category(row):
         return "simulator_error"
     if row["status"] == "invalid_environment":
         return "invalid_environment"
+    if row.get("binding_issue"):
+        return "unscored"
     if row["status"] == "completed" and row.get("success") is True:
         return "successes"
     if row["status"] in {"completed", "infeasible", "environment_infeasible"} and row.get("feasibility") == "infeasible":
