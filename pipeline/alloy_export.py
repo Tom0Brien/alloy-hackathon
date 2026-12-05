@@ -1,6 +1,6 @@
 """Antioch evaluation runs → Alloy missions (one ``.mcap`` plus a ``metadata.json`` sidecar per run).
 
-    uv run python -m pipeline alloy outputs/<invocation_id> [--out alloy_missions] [--video-hz 10]
+    uv run python -m pipeline alloy outputs/<invocation_id> [--out alloy_missions] [--video-hz 10] [--upload]
 
 Each run becomes the folder ``<out>/<scene>-<run_id[:8]>/``, which uploads to Alloy as one mission:
 
@@ -14,10 +14,19 @@ without a plugin):
   one flat message per sample, so it plots directly
 - ``/events`` (foxglove.Log): phase changes, clutter contacts (proxy), the outcome of each can, failed checks
 - ``/result`` (desk_eval.RunResult): the run's full result record, once at the end
+- ``/diagnosis`` (desk_eval.Diagnosis): the diagnosis below, once at the end
+- ``/diagnostics`` (diagnostic_msgs/msg/DiagnosticArray, as JSON): controller phase changes, clutter contacts,
+  and every can and check at the end; Alloy's Inspect > Diagnostics shows it
+
+Message times are the run's approximate wall-clock start (from its log) plus simulation seconds.
 - ``/camera/review`` (foxglove.CompressedImage): JPEG frames from the review camera, resampled to ``--video-hz``
 
-``metadata.json``: flat scalar keys (Alloy turns these into mission filters) for the scene, robot, outcome
-and failures, plus ``diagnosis``: per failed can, the measured evidence (reach, grasp IK error, lift, nearby
+The Foxglove schemas are the official ones (``pipeline/foxglove_schemas``), embedded in the file.
+
+``metadata.json``: Alloy's sidecar, flat scalar keys only (Alloy turns them into mission filters): scene,
+robot, outcome, failures, ``likely_cause`` and a one-line ``diagnosis_summary``.
+
+``diagnosis.json`` (also on ``/diagnosis``): per failed can, the measured evidence (reach, grasp IK error, lift, nearby
 clutter, contacts) and hints that separate "the scene is hard" from "the controller fell short". The hints
 are evidence for the agent to weigh, not verdicts; a counterfactual run (move the clutter or the can) is what
 settles it.
@@ -40,41 +49,11 @@ CLUTTER_NEAR_M = 0.05
 
 _LOG_LEVEL = {"debug": 1, "info": 2, "warning": 3, "error": 4}
 
+FOXGLOVE_SCHEMAS = Path(__file__).with_name("foxglove_schemas")  # official @foxglove/schemas JSON schemas
+
 SCHEMAS: dict[str, dict] = {
-    "foxglove.FrameTransform": {
-        "type": "object",
-        "properties": {
-            "timestamp": {"type": "object", "properties": {"sec": {"type": "integer"}, "nsec": {"type": "integer"}}},
-            "parent_frame_id": {"type": "string"},
-            "child_frame_id": {"type": "string"},
-            "translation": {"type": "object"},
-            "rotation": {"type": "object"},
-        },
-    },
-    "foxglove.SceneUpdate": {
-        "type": "object",
-        "properties": {"deletions": {"type": "array"}, "entities": {"type": "array"}},
-    },
-    "foxglove.Log": {
-        "type": "object",
-        "properties": {
-            "timestamp": {"type": "object"},
-            "level": {"type": "integer"},
-            "message": {"type": "string"},
-            "name": {"type": "string"},
-            "file": {"type": "string"},
-            "line": {"type": "integer"},
-        },
-    },
-    "foxglove.CompressedImage": {
-        "type": "object",
-        "properties": {
-            "timestamp": {"type": "object"},
-            "frame_id": {"type": "string"},
-            "data": {"type": "string", "contentEncoding": "base64"},
-            "format": {"type": "string"},
-        },
-    },
+    **{f"foxglove.{n}": json.loads((FOXGLOVE_SCHEMAS / f"{n}.json").read_text())
+       for n in ("FrameTransform", "SceneUpdate", "Log", "CompressedImage")},
     "desk_eval.TaskState": {
         "type": "object",
         "description": "Controller phase and measured positions (m, world frame) at one sample",
@@ -90,16 +69,60 @@ SCHEMAS: dict[str, dict] = {
         },
     },
     "desk_eval.RunResult": {"type": "object", "description": "The Antioch run's full result record"},
+    "diagnostic_msgs/msg/DiagnosticArray": {
+        "type": "object",
+        "description": "ROS 2 diagnostic_msgs/DiagnosticArray as JSON: controller phase, can and check status",
+        "properties": {
+            "header": {"type": "object", "properties": {
+                "stamp": {"type": "object", "properties": {"sec": {"type": "integer"}, "nanosec": {"type": "integer"}}},
+                "frame_id": {"type": "string"}}},
+            "status": {"type": "array", "items": {"type": "object", "properties": {
+                "level": {"type": "integer", "description": "0 OK, 1 WARN, 2 ERROR, 3 STALE"},
+                "name": {"type": "string"}, "message": {"type": "string"}, "hardware_id": {"type": "string"},
+                "values": {"type": "array", "items": {"type": "object", "properties": {
+                    "key": {"type": "string"}, "value": {"type": "string"}}}}}}},
+        },
+    },
+    "desk_eval.Diagnosis": {
+        "type": "object",
+        "description": "Per failed can: measured evidence, controller/environment hints and counterfactual runs",
+        "properties": {"summary": {"type": "string"}, "cans": {"type": "array"}},
+    },
 }
 
 
+_ORIGIN_NS = 0  # wall-clock time of sim t = 0 for the run being exported (set by export_run)
+
+
+def _run_origin_ns(run_dir: Path, results: dict) -> int:
+    """Approximate wall-clock start of the run: the log's last timestamp minus the run's wall seconds.
+
+    Message times are then that start plus simulation seconds, so missions sort by when they ran while
+    the timeline keeps sim time (the run is slower than real time).
+    """
+    import re
+    from datetime import UTC, datetime
+
+    wall = float(results.get("wall_seconds") or 0.0)
+    end = None
+    log = run_dir / "output.log"
+    if log.exists():
+        stamps = re.findall(r"^(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\dZ) \[", log.read_text(errors="replace"), re.MULTILINE)
+        if stamps:
+            end = datetime.strptime(stamps[-1], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
+    if end is None:
+        traj = run_dir / "trajectory.json"
+        end = traj.stat().st_mtime if traj.exists() else wall
+    return round((end - wall) * 1e9)
+
+
 def _stamp(t: float) -> dict:
-    sec = math.floor(t)
-    return {"sec": sec, "nsec": round((t - sec) * 1e9) % 1_000_000_000}
+    sec, nsec = divmod(_ns(t), 1_000_000_000)
+    return {"sec": sec, "nsec": nsec}
 
 
 def _ns(t: float) -> int:
-    return round(t * 1e9)
+    return _ORIGIN_NS + round(t * 1e9)
 
 
 def _yaw_quat(yaw: float) -> dict:
@@ -131,6 +154,7 @@ class Mission:
     mcap: Path
     metadata: dict
     messages: dict[str, int] = field(default_factory=dict)
+    diagnosis: list[dict] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------------------------- diagnosis
@@ -293,6 +317,84 @@ def _events(results: dict, samples: list[dict], end_t: float) -> list[Event]:
     return sorted(events, key=lambda e: e.t)
 
 
+# --------------------------------------------------------------------------------------------- result
+
+
+def _drop_empty(value):
+    """Remove None values and empty lists/dicts, recursively.
+
+    A field that is null in every message gets Arrow's null type, which Alloy's tables cannot store, and
+    the whole topic then fails to query ("Hosted SQL did not return a complete Arrow result").
+    """
+    if isinstance(value, dict):
+        out = {k: _drop_empty(v) for k, v in value.items()}
+        return {k: v for k, v in out.items() if v is not None and v != [] and v != {}}
+    if isinstance(value, list):
+        return [_drop_empty(v) for v in value if v is not None]
+    return value
+
+
+def _queryable_result(results: dict) -> dict:
+    """The result record reshaped for table-style querying in Alloy Storage.
+
+    Alloy's agent could not query the raw record: its clutter contacts are keyed by names such as
+    ``fingertips~bottle@Object_6`` and its first check carries the whole task layout as a JSON string. Here
+    keys are fixed identifiers, contacts are a list of records, check details are short strings, and fields
+    with no value are left out.
+    """
+    out = {k: v for k, v in results.items() if k not in ("cans", "checks", "clutter_contacts")}
+    out["cans"] = results.get("cans", [])
+    out["checks"] = [{"criterion": c.get("criterion"), "passed": bool(c.get("passed")),
+                      "detail": str(c.get("detail"))[:300]} for c in results.get("checks", [])]
+    out["clutter_contacts"] = [{"pair": pair, "t": c.get("t"), "while_can": c.get("while_can"), "phase": c.get("phase")}
+                               for pair, c in (results.get("clutter_contacts") or {}).items()]
+    return _drop_empty(out)
+
+
+# --------------------------------------------------------------------------------------------- diagnostics
+
+
+def _diag(t: float, statuses: list[dict]) -> tuple[float, dict]:
+    sec, nsec = divmod(_ns(t), 1_000_000_000)
+    return t, {"header": {"stamp": {"sec": sec, "nanosec": nsec}, "frame_id": ""}, "status": statuses}
+
+
+def _status(level: int, name: str, message: str, **values) -> dict:
+    return {"level": level, "name": name, "message": message, "hardware_id": "compact_franka",
+            "values": [{"key": k, "value": str(v)} for k, v in values.items()]}
+
+
+def _diagnostics(results: dict, samples: list[dict], diagnosis: list[dict], end_t: float):
+    """ROS-style status, which Alloy's Inspect > Diagnostics shows: the controller's phase at each change,
+    a warning at each clutter contact, and every can and check at the end."""
+    out, last = [], None
+    for s in samples:
+        if (s["phase"], s["can"]) != last:
+            last = (s["phase"], s["can"])
+            out.append(_diag(s["t"], [_status(0, "controller", f"can {s['can']}: {s['phase']}" if s["can"] >= 0
+                                              else s["phase"], phase=s["phase"], can=s["can"])]))
+    for pair, c in (results.get("clutter_contacts") or {}).items():
+        out.append(_diag(c["t"], [_status(1, "clutter contact (proxy)", pair, while_can=c.get("while_can"),
+                                          phase=c.get("phase"))]))
+    by_can = {d["can"]: d for d in diagnosis}
+    final = []
+    for record in results.get("cans", []):
+        i = record["can"]
+        if record.get("in_bin"):
+            final.append(_status(0, f"can {i}", "in bin", ik_error_at_grasp_m=record.get("ik_error_at_grasp_m")))
+        else:
+            d = by_can.get(i, {})
+            final.append(_status(2, f"can {i}", f"{record.get('failure_reason')} (likely {d.get('likely', 'unknown')})",
+                                 ik_error_at_grasp_m=record.get("ik_error_at_grasp_m"),
+                                 max_lift_m=record.get("max_lift_m"),
+                                 **{f"hint_{k}": h["hint"] for k, h in enumerate(d.get("hints", []))}))
+    for check in results.get("checks", []):
+        final.append(_status(0 if check.get("passed") else 2, f"check: {check['criterion']}",
+                             "passed" if check.get("passed") else str(check.get("detail"))[:200]))
+    out.append(_diag(end_t, final))
+    return out
+
+
 # --------------------------------------------------------------------------------------------- scene
 
 
@@ -380,7 +482,9 @@ def _frames(run_dir: Path, end_t: float, hz: float):
 def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video_hz: float = 10.0) -> Mission:
     from mcap.writer import CompressionType, Writer
 
+    global _ORIGIN_NS
     results = run.get("results") or {}
+    _ORIGIN_NS = _run_origin_ns(run_dir, results)
     trajectory = json.loads((run_dir / "trajectory.json").read_text())
     task, samples = trajectory["task"], trajectory["samples"]
     end_t = float(results.get("sim_seconds") or (samples[-1]["t"] if samples else 0.0))
@@ -397,7 +501,7 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
         writer = Writer(stream, compression=CompressionType.LZ4)
         writer.start(profile="", library="desk-eval alloy_export")
         schema_ids = {name: writer.register_schema(name=name, encoding="jsonschema",
-                                                   data=json.dumps({"title": name, **body}).encode())
+                                                   data=json.dumps({**body, "title": name}).encode())
                       for name, body in SCHEMAS.items()}
         topics = {
             "/tf": "foxglove.FrameTransform",
@@ -405,6 +509,8 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
             "/task/state": "desk_eval.TaskState",
             "/events": "foxglove.Log",
             "/result": "desk_eval.RunResult",
+            "/diagnosis": "desk_eval.Diagnosis",
+            "/diagnostics": "diagnostic_msgs/msg/DiagnosticArray",
             "/camera/review": "foxglove.CompressedImage",
         }
         channels = {topic: writer.register_channel(topic=topic, message_encoding="json", schema_id=schema_ids[s])
@@ -438,7 +544,10 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
         for e in _events(results, samples, end_t):
             messages.append((e.t, "/events", {"timestamp": _stamp(e.t), "level": _LOG_LEVEL[e.level],
                                               "message": e.message, "name": e.name, "file": "", "line": 0}))
-        messages.append((end_t, "/result", {**results, "diagnosis": diagnosis}))
+        summary_line = _summary_line(diagnosis, results)
+        messages.append((end_t, "/result", _queryable_result(results)))
+        messages.append((end_t, "/diagnosis", _drop_empty({"summary": summary_line, "cans": diagnosis})))
+        messages.extend((t, "/diagnostics", m) for t, m in _diagnostics(results, samples, diagnosis, end_t))
         for t, jpeg in _frames(run_dir, end_t, video_hz):
             messages.append((t, "/camera/review", {"timestamp": _stamp(t), "frame_id": "review_camera",
                                                     "data": base64.b64encode(jpeg).decode(), "format": "jpeg"}))
@@ -447,14 +556,19 @@ def export_run(run_dir: Path, run: dict, invocation: dict, out_root: Path, video
         writer.add_metadata("desk_eval", {k: str(v) for k, v in _flat_metadata(run, invocation, results).items()})
         writer.finish()
 
+    # Alloy's sidecar: flat scalars only (they become mission filters). The nested diagnosis is on /diagnosis
+    # in the MCAP and in diagnosis.json beside it.
     metadata = {
         **_flat_metadata(run, invocation, results),
-        "diagnosis_summary": _summary_line(diagnosis, results),
-        "diagnosis": diagnosis,
-        "topics": {topic: {"schema": topics[topic], "messages": counts.get(topic, 0)} for topic in topics},
+        "likely_cause": ",".join(sorted({d["likely"] for d in diagnosis})) or "none",
+        "diagnosis_summary": summary_line,
     }
     (folder / "metadata.json").write_text(json.dumps(metadata, indent=2, default=str))
-    return Mission(folder, path, metadata, counts)
+    (folder / "diagnosis.json").write_text(json.dumps({
+        "summary": summary_line, "cans": diagnosis,
+        "topics": {topic: {"schema": topics[topic], "messages": counts.get(topic, 0)} for topic in topics},
+    }, indent=2, default=str))
+    return Mission(folder, path, metadata, counts, diagnosis)
 
 
 def _flat_metadata(run: dict, invocation: dict, results: dict) -> dict:
@@ -498,3 +612,52 @@ def export_invocation(invocation_dir: Path, out_root: Path, video_hz: float = 10
             continue
         missions.append(export_run(run_dir, run, summary, out_root, video_hz))
     return missions
+
+
+# --------------------------------------------------------------------------------------------- upload
+
+ALLOY_DATA_URL = "https://data.usealloy.ai"
+
+
+def _load_alloy_env(env_file: Path = Path(".env")) -> None:
+    """Take ALLOY_API_KEY / ALLOY_DATA_URL from .env unless they are already set in the environment."""
+    import os
+
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            key, sep, value = line.strip().partition("=")
+            if sep and key in ("ALLOY_API_KEY", "ALLOY_DATA_URL") and key not in os.environ:
+                os.environ[key] = value.strip().strip("'\"")
+    os.environ.setdefault("ALLOY_DATA_URL", ALLOY_DATA_URL)
+
+
+def upload_mission(mission: Mission, prefix: str = "desk-eval") -> dict:
+    """Upload a mission's run.mcap and metadata.json to Alloy Storage.
+
+    The folder is ``uploads/sdk-uploads/<prefix>/<mission>-<8 hex of the MCAP's sha256>/``: Storage cannot
+    overwrite, so a changed export gets a new folder and re-uploading the same export is reported as such.
+
+    The SDK sends the sidecar first, as Alloy expects. diagnosis.json stays local (the SDK takes only .mcap and
+    metadata sidecars, and its content is already on /diagnosis in the MCAP).
+    """
+    import hashlib
+    import shutil
+    import tempfile
+
+    from alloy import storage
+
+    _load_alloy_env()
+    digest = hashlib.sha256(mission.mcap.read_bytes()).hexdigest()[:8]
+    name = f"{mission.folder.name}-{digest}"
+    with tempfile.TemporaryDirectory() as tmp:
+        staged = Path(tmp) / name
+        staged.mkdir()
+        for file in ("metadata.json", "run.mcap"):
+            shutil.copy2(mission.folder / file, staged / file)
+        try:
+            result = storage.upload_folder(staged, path=f"{prefix}/{name}")
+        except storage.AlloyStorageConflictError:
+            return {"path": f"{prefix}/{name}", "prefix": f"uploads/sdk-uploads/{prefix}/{name}/", "keys": [],
+                    "bytes": 0, "already_uploaded": True}
+    return {"path": result.path, "prefix": result.prefix, "keys": [f.key for f in result.files],
+            "bytes": result.total_bytes}

@@ -108,28 +108,42 @@ Building the compact robot also turned up two Isaac details: a PhysX articulatio
 
 ### Alloy missions (`pipeline alloy`)
 
-Each downloaded Antioch run becomes an Alloy mission, a folder holding `run.mcap` and `metadata.json`, so an Alloy agent can diagnose the controller or the scene from the run's own data:
+Each downloaded Antioch run becomes an Alloy mission: a folder holding `run.mcap`, `metadata.json` and `diagnosis.json`. `--upload` sends the first two to Alloy Storage using `alloy-sdk`, which reads `ALLOY_API_KEY` from `.env`:
 
 ```bash
-uv run python -m pipeline alloy outputs/<invocation_id>      # -> alloy_missions/<scene>-<run>/
+uv run python -m pipeline alloy outputs/<invocation_id> --upload  # -> uploads/sdk-uploads/desk-eval/<scene>-<run>-<hash>/
 ```
 
-The MCAP uses JSON messages under Foxglove schema names, so Foxglove and Alloy display it directly:
+**The MCAP.** Its messages are JSON, using the official Foxglove schemas and a ROS `DiagnosticArray`:
 
 - `/tf`: base and hand poses
-- `/scene`: desk, clutter, bin volume and the cans as they move
+- `/scene`: desk, clutter, bin volume and the moving cans
 - `/task/state`: controller phase, positions, and hand–can and base–can distances
 - `/events`: phase changes, clutter contacts, per-can outcomes and failed checks
-- `/result`: the full result record
-- `/camera/review`: review camera JPEGs at 10 Hz
+- `/diagnostics`: shown under Alloy's Inspect → Diagnostics
+- `/diagnosis` and `/result`
+- `/camera/review`: review camera frames at 10 Hz
 
-`metadata.json` holds flat filter keys (scene, robot, outcome, failure reasons, failed checks) and a `diagnosis` for each can that did not reach the bin. Each diagnosis contains:
+Message times are the run's approximate wall-clock start plus simulation seconds.
 
-- the measured evidence, compared against the cans the same run cleared
+**metadata.json.** Flat filter keys: scene, robot, outcome, failure reasons, failed checks, `likely_cause` and `diagnosis_summary`.
+
+**The diagnosis.** For each can that did not reach the bin, it records:
+
+- the measured evidence, compared with the cans the same run cleared
 - hints labelled `controller` or `environment`
 - the counterfactual runs that would settle which one it is
 
-Example: the IMG_2125 desk, can 2. The hand lined up within 2 mm over the can, but stopped 3.2 cm short of the grasp pose; the cleared cans were reached within 0.7 cm. Its fingertip hit a metallic bottle 2.4 cm away. The export proposes three counterfactual runs: move the bottle, move the can, or rotate the grasp.
+**Tested with Alloy on 5 December 2026.**
+
+- The SDK upload ingested in under a minute, and Inspect listed all topics with their schemas.
+- The sidecar's keys were attached to the recording.
+- The SDK upload lands in Storage only; it does not create a mission. Missions → Upload, with the same two files, does.
+- Alloy's agent, asked about the IMG_2125 run in Storage, reached the same diagnosis from `/events`, `/diagnosis` and `/task/state`, citing timestamps:
+  - can 2's descent was blocked at 51.0 s by the bottle contact (proxy)
+  - it missed the grasp pose by 3.2 cm, against at most 0.7 cm on the cleared cans
+  - it reached the can horizontally, to within 0.1 cm
+- The agent added one finding of its own: the controller went on to close and lift although the descent had failed, so there is no recovery step.
 
 ## AI tools used
 

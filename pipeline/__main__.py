@@ -234,14 +234,21 @@ def main(argv: list[str] | None = None) -> int:
     alloy.add_argument("invocation", help="outputs/<invocation_id> (with summary.json and run folders)")
     alloy.add_argument("--out", default="alloy_missions", help="missions are written to <out>/<scene>-<run>/")
     alloy.add_argument("--video-hz", type=float, default=10.0, help="review camera frame rate in the MCAP (0: none)")
+    alloy.add_argument("--upload", action="store_true", help="upload each mission to Alloy Storage (ALLOY_API_KEY in .env)")
     args = parser.parse_args(argv)
 
     if args.command == "alloy":
-        from pipeline.alloy_export import export_invocation
+        from pipeline.alloy_export import export_invocation, upload_mission
 
         for mission in export_invocation(Path(args.invocation), Path(args.out), args.video_hz):
             size = mission.mcap.stat().st_size / 2**20
             print(f"alloy   {mission.folder}  ({size:.1f} MiB)  {mission.metadata['diagnosis_summary']}")
+            if args.upload:
+                uploaded = upload_mission(mission)
+                if uploaded.get("already_uploaded"):
+                    print(f"upload  {uploaded['prefix']}  already uploaded (same export)")
+                else:
+                    print(f"upload  {uploaded['prefix']}  ({len(uploaded['keys'])} files, {uploaded['bytes'] / 2**20:.1f} MiB)")
         return 0
     if args.command == "ingest":
         return _ingest(args)
