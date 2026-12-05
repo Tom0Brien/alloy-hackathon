@@ -1,0 +1,32 @@
+{
+  "source": "Provisional hackathon evaluation envelope. Dimensions describe designed static props in simulation.",
+  "support": "support",
+  "assets": {
+    "low_block": {
+      "size_m": [
+        0.032,
+        0.032,
+        0.04
+      ],
+      "source": "Team SceneSpec Block procedural cube, pilot low profile"
+    },
+    "upright_block": {
+      "size_m": [
+        0.035,
+        0.04,
+        0.08
+      ],
+      "source": "Team SceneSpec Block procedural cube, pilot upright profile"
+    }
+  },
+  "max_count": 1,
+  "anchor_roles": [
+    "target",
+    "clutter"
+  ],
+  "anchor_distance_m": [
+    0.065,
+    0.13
+  ],
+  "minimum_gap_m": 0.005
+}

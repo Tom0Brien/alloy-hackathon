@@ -12,6 +12,8 @@ from pathlib import Path
 
 from adaptive.core import Scene, digest, number
 from adaptive.spatial import separation_factors
+from adaptive.adapters.enrichment import check_edits
+from adaptive.enrichment import bounds_for
 from adaptive.adapters.calibration import calibrated_input, finish_ingest
 
 
@@ -112,10 +114,17 @@ class SceneAdapter:
             return "unsupported operation"
 
     def project(self, changes):
+        check_edits(self.scene, changes)
         raw = deepcopy(self.raw)
         for edit in changes:
             key, field, value = edit["entity"], edit["field"], deepcopy(edit["value"])
-            if self.team:
+            if field == "add_obstacle":
+                if self.team:
+                    lo, hi = bounds_for(value)
+                    raw.setdefault("clutter", []).append(dict(name=key, min=lo, max=hi))
+                else:
+                    raw["entities"][key] = value
+            elif self.team:
                 path = self.paths[key, field]
                 raw[path[0]][path[1]][path[2]] = value
             elif field == "xy":
@@ -133,7 +142,12 @@ class SceneAdapter:
         if raw.get("constraints") or any(e.get("constraints") for e in self.scene.entities.values()):
             raise ValueError("explicit constraints require an adapter that implements them")
         if self.team:
-            spec = self.reader(raw)
+            try:
+                spec = self.reader(raw)
+            except ValueError as exc:
+                if any(edit["field"] == "add_obstacle" for edit in changes):
+                    raise ValueError(f"simulator compatibility: {exc}") from exc
+                raise
             if getattr(self, "round_support", False):
                 # The owner's SceneSpec checks the bounding rectangle of the capture.
                 rx, ry = (v / 2 for v in spec.desk.size)
@@ -195,6 +209,10 @@ def team_usda_writer(spec_path, adapter):
             layer.TransferContent(adapter.capture_layer)
             stage = Usd.Stage.Open(layer)
             stage.GetDefaultPrim().SetCustomDataByKey("task:spec_name", spec.name)
+            new_blocks = spec.clutter[len(adapter.raw.get("clutter", [])):]
+            if new_blocks:
+                from dataclasses import replace
+                builder.add_blocks(stage, replace(spec, clutter=new_blocks, obstacles=()))
             for i, prim_path in enumerate(adapter.target_paths):
                 target = stage.GetPrimAtPath(prim_path)
                 translate = target.GetAttribute("xformOp:translate")

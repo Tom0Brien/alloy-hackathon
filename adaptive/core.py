@@ -46,6 +46,9 @@ def check_recipe(scene, recipe):
 
 
 def realise(scene, factor=None, value=None):
+    if factor is not None and scene.capabilities[factor]["op"] == "add_obstacle":
+        from adaptive.enrichment import place
+        return place(scene, factor, value)
     entities = deepcopy(scene.entities)
     changes = []
     if factor is not None:
@@ -129,6 +132,7 @@ def baseline_value(scene, edit):
 def generate_batch(scene, recipes, seed, count, validate, *, initial=False, experiment=None, seen=(), blocked=()):
     """validate(changes) checks the projected baseline and raises ValueError on rejection."""
     from adaptive.evidence import condition_key
+    from adaptive.enrichment import PlacementRejected
 
     if count < 1 or (not recipes and experiment is None):
         raise ValueError("positive count and at least one supported recipe required")
@@ -173,10 +177,24 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False, expe
                 value = planned[2] if attempt == 0 and planned[2] is not None else rng.uniform(*planned[1])
             else:
                 value = rng.uniform(*recipe["range"]) if recipe else None
-            entities, changes = realise(scene, factor, value)
+            try:
+                entities, changes = realise(scene, factor, value)
+            except PlacementRejected as exc:
+                rejected[str(exc)] += 1
+                if initial and planned and attempt == 0 and planned[2] is not None:
+                    missed_endpoints.append(dict(factor=factor, value=value, reason=str(exc)))
+                continue
             features = measure(entities)
             if recipe:
                 features["parameter"] = value
+                if scene.capabilities[factor]["op"] == "add_obstacle":
+                    anchor = scene.entities[scene.capabilities[factor]["entity"]]
+                    gaps = []
+                    for edit in changes:
+                        box = edit["value"]
+                        gaps.append(math.hypot(*(max(0, abs(x-y)-(a+b)/2) for x,y,a,b in
+                                    zip(box["xy"], anchor["xy"], box["size"], anchor["size"], strict=True))))
+                    features["enrichment/reference_gap_m"] = min(gaps)
             if comparison and not control:
                 low, high = comparison["bands"][arm]
                 if not low <= features.get(comparison["feature"], math.inf) <= high:
@@ -185,7 +203,7 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False, expe
                 key = condition_key(changes)
                 if key in forbidden or (not control and repeat is None and key in occupied):
                     continue
-                if not control and all(edit["value"] == baseline_value(scene, edit) for edit in changes):
+                if not control and all(edit["field"] != "add_obstacle" and edit["value"] == baseline_value(scene, edit) for edit in changes):
                     continue
             if band and not band["low"] <= features.get(band["feature"], math.inf) <= band["high"]:
                 continue
