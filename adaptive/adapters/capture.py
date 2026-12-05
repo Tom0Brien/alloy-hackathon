@@ -62,6 +62,16 @@ class DetectionAdapter(CaptureLayoutAdapter):
         parts = {}
         self.assembly = "assembly"
         self.movable = []
+        links = raw.get("attachments", [])
+        parents = {link["child"]: link["parent"] for link in links}
+        def attached_to_desktop(name):
+            seen = set()
+            while name in parents:
+                if name in seen:
+                    raise ValueError("cyclic capture attachment")
+                seen.add(name)
+                name = parents[name]
+            return name == "Desktop"
         for i, obj in enumerate(raw.get("objects", [])):
             shape = obj.get("shape")
             if shape not in {"box", "cylinder"} or not all(number(obj.get(k)) for k in
@@ -73,7 +83,7 @@ class DetectionAdapter(CaptureLayoutAdapter):
             # World AABB of the primitive's local bounding box after X tilt and Z yaw.
             yaw, tilt = map(math.radians, (obj["yaw"],obj["tilt"]))
             top = obj["z"]/100 + (abs(math.sin(tilt))*d + abs(math.cos(tilt))*h)/2
-            if top <= 1e-9 and obj["z"] < 0:
+            if attached_to_desktop(obj.get("name")) or (top <= 1e-9 and obj["z"] < 0):
                 continue
             self.movable.append(i)
             d_rot = abs(math.cos(tilt))*d + abs(math.sin(tilt))*h
@@ -82,6 +92,7 @@ class DetectionAdapter(CaptureLayoutAdapter):
                                  size=[c*w+s*d_rot, s*w+c*d_rot], z=obj["z"]/100)
         model = layout(desk, parts, "assembly", task or raw.get("task"))
         model["constraints"] = raw.get("constraints")
+        model["context"]["attachments"] = links
         super().__init__(model)
         self.scene.key = digest([self.scene.key, raw])
 
@@ -93,4 +104,7 @@ class DetectionAdapter(CaptureLayoutAdapter):
                 obj = raw["objects"][index]
                 obj["x"] += dx*100
                 obj["y"] += dy*100
+                if "hinge" in obj:
+                    obj["hinge"][0] += dx*100
+                    obj["hinge"][1] += dy*100
         return raw

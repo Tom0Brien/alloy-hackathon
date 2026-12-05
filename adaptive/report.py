@@ -17,10 +17,14 @@ def summarise(batch, feedback):
             raise ValueError("adaptive environment labelled as held out")
         label = row.get("condition") or conditions.get(key, "unspecified")
         counts = groups.setdefault((cohort, label), Counter())
-        if row.get("feasibility") == "infeasible":
+        if row["status"] == "error":
+            counts["simulator_error"] += 1
+        elif row["status"] == "invalid_environment":
+            counts["invalid_environment"] += 1
+        elif row.get("feasibility") == "infeasible":
             counts["environment_infeasible"] += 1
         elif row["status"] != "completed" or type(row["success"]) is not bool:
-            counts["error_or_unknown"] += 1
+            counts["unscored"] += 1
         elif row["success"]:
             counts["successes"] += 1
         elif row.get("feasibility") == "feasible":

@@ -33,6 +33,11 @@ def team_view(raw, reader):
                 "goal": dict(role="goal", xy=list(spec.bin.center),
                              surface=getattr(spec.bin, "surface", "desk"))}
     caps, paths = {}, {}
+    for group in ("clutter", "obstacles"):
+        for i, block in enumerate(getattr(spec, group, ())):
+            entities[f"{group}-{i}"] = dict(role=group, name=block.name,
+                xy=[(a+b)/2 for a,b in zip(block.min[:2], block.max[:2])],
+                size=[b-a for a,b in zip(block.min[:2], block.max[:2])])
     for i, can in enumerate(spec.cans):
         key = f"target-{i}"
         entities[key] = dict(role="target", xy=list(can.position), support="support",
@@ -157,12 +162,51 @@ def team_usda_writer(spec_path, adapter):
     if Path(builder.__file__).resolve().parents[1] != root:
         raise ValueError("a different pipeline checkout is already imported")
 
-    def write(changes, path):
-        spec = adapter.reader(adapter.project(changes))
-        stage = builder.build_stage(spec)
+    def write(raw, path):
+        spec = adapter.reader(raw)
+        if hasattr(adapter, "capture_layer"):
+            from pxr import Gf, Sdf, Usd
+            layer = Sdf.Layer.CreateAnonymous(".usda")
+            layer.TransferContent(adapter.capture_layer)
+            stage = Usd.Stage.Open(layer)
+            stage.GetDefaultPrim().SetCustomDataByKey("task:spec_name", spec.name)
+            for i, prim_path in enumerate(adapter.target_paths):
+                target = stage.GetPrimAtPath(prim_path)
+                translate = target.GetAttribute("xformOp:translate")
+                z = translate.Get()[2]
+                translate.Set(Gf.Vec3d(*spec.cans[i].position, z))
+                target.GetAttribute("physics:mass").Set(spec.cans[i].mass)
+        else:
+            stage = builder.build_stage(spec)
         path.write_text(stage.GetRootLayer().ExportToString())
         return dict(scene_asset=f"{runner.ASSET_PREFIX}/{spec.name}", scene_version=builder.scene_version(path))
     return write
+
+
+def ingest_adapter(capture, sidecar, spec_path, task):
+    """Keep the teammate's flattened capture as the source of geometry for every trial."""
+    from pxr import Sdf, Usd
+    sys.path.insert(0, str(Path(spec_path).resolve().parents[1]))
+    try:
+        from pipeline.ingest import ingest_capture
+        with tempfile.TemporaryDirectory() as tmp:
+            result = ingest_capture(capture, sidecar=sidecar, out_dir=tmp)
+            report = json.loads(result.report_path.read_text())
+            adapter = SceneAdapter(report["spec"], reader=team_reader(spec_path), task=task)
+            adapter.capture_layer = Sdf.Layer.CreateAnonymous(".usda")
+            adapter.capture_layer.TransferContent(Sdf.Layer.FindOrOpen(str(result.usd_path)))
+    finally:
+        sys.path.pop(0)
+    stage = Usd.Stage.Open(adapter.capture_layer)
+    targets = sorted((p.GetCustomDataByKey("task:index"), str(p.GetPath())) for p in stage.Traverse()
+                     if p.GetCustomDataByKey("task:role") == "target")
+    if [i for i, _ in targets] != list(range(len(report["spec"]["cans"]))):
+        raise ValueError("capture target indices disagree with derived spec")
+    adapter.target_paths = [path for _, path in targets]
+    adapter.scene.context.update(capture_metadata=report["capture_metadata"], warnings=result.warnings)
+    adapter.scene.key = digest([adapter.scene.key, adapter.capture_layer.ExportToString()])
+    adapter.capture_report = {k:report[k] for k in ("frame", "scale_check", "warnings", "objects", "cans", "capture_metadata")}
+    return adapter
 
 
 def export_batch(adapter, batch, destination, usda_writer=None):
@@ -177,8 +221,13 @@ def export_batch(adapter, batch, destination, usda_writer=None):
         manifest = deepcopy(batch)
         for row in manifest["environments"]:
             path = stage / (row["environment_id"] + adapter.suffix)
-            adapter.write(row["changes"], path)
             if usda_writer:
-                row.update(usda_writer(row["changes"], path.with_suffix(".usda")))
+                raw = adapter.project(row["changes"])
+                # This is a generated asset identity. Even identical control geometry gets its own binding.
+                raw["name"] = row["environment_id"]
+                path.write_text(json.dumps(raw, indent=2, allow_nan=False), encoding="utf-8")
+                row.update(usda_writer(raw, path.with_suffix(".usda")))
+            else:
+                adapter.write(row["changes"], path)
         (stage / "batch.json").write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
         stage.rename(destination)

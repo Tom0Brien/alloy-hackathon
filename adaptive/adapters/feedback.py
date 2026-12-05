@@ -2,7 +2,11 @@
 
 
 def feasibility(*sources):
+    # This field must come from a task-independent check. A policy's own failure reason is insufficient.
     for source in sources:
+        evidence = source.get("feasibility_evidence")
+        if not evidence or isinstance(evidence, dict) and evidence.get("independent") is False:
+            continue
         value = source.get("feasibility", source.get("feasible"))
         if value is True or value in ("feasible", "reachable"):
             return "feasible"
@@ -25,16 +29,21 @@ def normalise_feedback(raw):
             if run.get("error") or metrics.get("error") or outcome in {"error", "errored", "cancelled", "timeout", "timed_out"}:
                 status = "error"
             elif outcome in {"passed", "failed"} and type(count) is int and type(total) is int and 0 <= count <= total and total > 0:
-                # A failed platform check with every target cleared is ambiguous.
-                if (outcome == "passed") == (count == total):
-                    status, success = "completed", count == total
-            if metrics.get("xy_jitter_m", 0) != 0:
+                gap_violation = any(type(metrics.get(k)) in (float, int) and metrics[k] < 0 for k in
+                                    ("min_base_desk_gap_m", "min_base_obstacle_gap_m"))
+                task_failed = count < total or bool(metrics.get("clutter_contacts")) or gap_violation
+                if (outcome == "failed") == task_failed:
+                    status, success = "completed", not task_failed
+            if status != "error" and (metrics.get("environment_valid") is False or run.get("status") == "invalid_environment"):
+                status, success = "invalid_environment", None
+            if status == "completed" and metrics.get("xy_jitter_m", 0) != 0:
                 status, success = "unmatched_layout", None
             records.append(dict(environment_id=run.get("environment_id", raw.get("environment_id")),
                                 policy_version=run.get("policy_version", raw.get("policy_version")),
                                 cohort=run.get("cohort", raw.get("cohort", "adaptive_stress")),
                                 condition=run.get("condition", raw.get("condition")),
                                 feasibility=feasibility(metrics, run, raw), source=raw.get("source", "unspecified"),
+                                feasibility_evidence=metrics.get("feasibility_evidence") or run.get("feasibility_evidence") or raw.get("feasibility_evidence"),
                                 controller_mode=metrics.get("drop_pattern", run.get("drop_pattern")),
                                 status=status, success=success, reasons=run.get("failures"),
                                 run_id=run.get("run_id"), metrics=metrics))
@@ -42,13 +51,19 @@ def normalise_feedback(raw):
                                scene_version=metrics.get("scene_version", raw.get("scene_version")))
         return records
     status = "error" if raw.get("error") else raw.get("status", "unknown")
+    if status == "simulator_error":
+        status = "error"
+    if status != "error" and raw.get("environment_valid") is False:
+        status = "invalid_environment"
     success = raw.get("success")
     return [dict(environment_id=raw.get("environment_id"), policy_version=raw.get("policy_version"),
-                 feasibility=feasibility(raw), source=raw.get("source", "unspecified"),
+                 feasibility=feasibility(raw), feasibility_evidence=raw.get("feasibility_evidence"),
+                 source=raw.get("source", "unspecified"),
                  cohort=raw.get("cohort", "adaptive_stress"),
                  condition=raw.get("condition"),
                  status=status, success=success if status == "completed" and type(success) is bool else None,
-                 reasons=raw.get("reasons"), metrics=raw.get("metrics"), controller_mode=raw.get("controller_mode"))]
+                 reasons=raw.get("reasons"), metrics=raw.get("metrics"), controller_mode=raw.get("controller_mode"),
+                 run_id=raw.get("run_id"), scene_asset=raw.get("scene_asset"), scene_version=raw.get("scene_version"))]
 
 
 def join_team_results(batch, rows):
@@ -58,7 +73,13 @@ def join_team_results(batch, rows):
     for env in by_id.values():
         if env.get("scene_version"):
             by_asset.setdefault((env["scene_asset"], env["scene_version"]), []).append(env["environment_id"])
+    run_ids = set()
     for row in rows:
+        run_id = row.get("run_id")
+        if run_id and run_id in run_ids:
+            raise ValueError(f"duplicate simulation run {run_id}")
+        if run_id:
+            run_ids.add(run_id)
         binding = row.get("scene_asset"), row.get("scene_version")
         if not all(binding):
             continue

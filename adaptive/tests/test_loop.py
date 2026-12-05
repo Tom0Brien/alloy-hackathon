@@ -43,13 +43,14 @@ class LoopTest(unittest.TestCase):
     def test_attribution_errors_and_held_out(self):
         b = self.generate()
         result = dict(environment_id=b["environments"][2]["environment_id"], status="completed", success=False)
-        rows = normalise_feedback([result, dict(result, feasibility="infeasible"), dict(result, status="error"),
-                                   dict(result, feasibility="feasible"), dict(result, environment_id="external",
+        rows = normalise_feedback([result, dict(result, feasibility="infeasible", feasibility_evidence="workspace control"),
+                                   dict(result, status="error"), dict(result, feasibility="feasible", feasibility_evidence="independent path"),
+                                   dict(result, environment_id="external",
                                    cohort="representative_held_out", condition="ordinary", success=True)])
         report = summarise(b, rows)
         group = next(iter(report["adaptive_stress"].values()))
         self.assertEqual([group[k] for k in ("failure_attribution_unknown","environment_infeasible",
-                                             "error_or_unknown","failure_on_feasible","eligible_attempts")],
+                                             "simulator_error","failure_on_feasible","eligible_attempts")],
                          [1, 1, 1, 1, 2])
         self.assertEqual(report["representative_held_out"]["ordinary"]["success_rate"], 1)
         self.assertEqual(discover(b, rows), {})

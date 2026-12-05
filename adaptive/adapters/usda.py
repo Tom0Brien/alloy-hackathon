@@ -14,24 +14,47 @@ class CaptureAdapter(CaptureLayoutAdapter):
             raise ValueError("USDA input requires the optional usd-core package") from exc
 
         self.layer = Sdf.Layer.CreateAnonymous(".usda")
-        self.layer.ImportFromString(path.read_text(encoding="utf-8-sig"))
+        if path.suffix.lower() == ".usda":
+            self.layer.ImportFromString(path.read_text(encoding="utf-8-sig"))
+        else:
+            source = Sdf.Layer.FindOrOpen(str(path.resolve()))
+            if not source:
+                raise ValueError("unable to open USD layer")
+            self.layer.TransferContent(source)
         stage = Usd.Stage.Open(self.layer)
         root = stage.GetDefaultPrim()
-        names = {p.GetName() for p in root.GetChildren()} if root else set()
+        leaves = {}
+        fixed = set()
+        for prim in root.GetChildren() if root else []:
+            if prim.GetName().startswith("Assembly_") and prim.IsA(UsdGeom.Xform):
+                if UsdGeom.Xformable(prim).GetLocalTransformation() != Gf.Matrix4d(1):
+                    raise ValueError("unsupported transformed assembly")
+                children = list(prim.GetChildren())
+                if any(p.GetName() == "Desktop" for p in children):
+                    fixed.update(p.GetName() for p in children)
+            else:
+                children = [prim]
+            for child in children:
+                if child.GetChildren() or child.GetName() in leaves:
+                    raise ValueError("unsupported nested or duplicate capture primitive")
+                leaves[child.GetName()] = child
+        names = set(leaves)
         manual = names == {"Desktop", "LaptopBase", "LaptopScreen"}
         detected = "Desktop" in names and all(n.startswith("Object_") for n in names - {"Desktop"})
         if (not root or UsdGeom.GetStageMetersPerUnit(stage) != 1 or UsdGeom.GetStageUpAxis(stage) != "Z"
                 or self.layer.GetExternalReferences() or root.GetPath().pathElementCount != 1
                 or UsdGeom.Xformable(root).GetLocalTransformation() != Gf.Matrix4d(1)
-                or not (manual or detected) or len(list(stage.Traverse())) != len(names) + 1):
+                or not (manual or detected)):
             raise ValueError("unsupported capture structure, units, references or coordinate frame")
         cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
         parts = {}
         self.parts = {}
         for name in sorted(names):
-            prim = root.GetChild(name)
+            prim = leaves[name]
             ops = UsdGeom.Xformable(prim).GetOrderedXformOps()
             expected = ["transform"] if manual else ["translate","rotateZ","rotateX","scale"]
+            if detected and prim.HasAttribute("xformOp:translate:fromHinge"):
+                expected.append("translate:fromHinge")
             if (not (prim.IsA(UsdGeom.Cube) or prim.IsA(UsdGeom.Cylinder))
                     or [op.GetOpName() for op in ops] != ["xformOp:"+s for s in expected]
                     or any(attr.GetNumTimeSamples() for attr in prim.GetAttributes())):
@@ -47,7 +70,7 @@ class CaptureAdapter(CaptureLayoutAdapter):
                     raise ValueError("unsupported desktop cylinder axis")
                 desk = dict(footprint, role="support", shape="cylinder" if cylinder else "box")
             else:
-                if detected and box.GetMax()[2] <= 1e-9 and box.GetMidpoint()[2] < 0:
+                if name in fixed or (detected and box.GetMax()[2] <= 1e-9 and box.GetMidpoint()[2] < 0):
                     continue
                 self.parts[str(prim.GetPath())] = ops[0].GetOpName()
                 parts[name] = footprint
