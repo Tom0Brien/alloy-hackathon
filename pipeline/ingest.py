@@ -67,7 +67,8 @@ def is_target(cls: str, targets) -> bool:
     return any(t.lower() in words or cls.lower() == t.lower() for t in targets)
 # Plausible sizes (sorted horizontal dims, height) per class; a mismatch is a warning, not an error.
 CLASS_PRIORS = {
-    "laptop": {"footprint": ((0.24, 0.42), (0.16, 0.30))},
+    # Axis-aligned footprint of base + open lid: a turned laptop with its lid leaning back measures larger.
+    "laptop": {"footprint": ((0.24, 0.48), (0.16, 0.40))},
     "can": {"diameter": (0.04, 0.09), "height": (0.07, 0.25)},
 }
 DESK_HEIGHT_RANGE = (0.30, 1.10)
@@ -334,6 +335,7 @@ def ingest_capture(
                 "confidence": item.confidence,
                 "min_m": [round(v, 4) for v in box_lo],
                 "max_m": [round(v, 4) for v in box_hi],
+                "parts": len(item.corners) // 8,
             }
         )
     warnings += _prior_warnings(entries)
@@ -586,13 +588,22 @@ def _prior_warnings(entries: list[dict]) -> list[str]:
         prior = CLASS_PRIORS.get(cls)
         if not prior:
             continue
-        if cls != "can":  # parts of one object (laptop base + screen) are checked as their union
-            union = {
-                "path": " + ".join(e["path"] for e in group),
-                "min_m": [min(e["min_m"][k] for e in group) for k in range(3)],
-                "max_m": [max(e["max_m"][k] for e in group) for k in range(3)],
+        # A multi-part item (a labelled assembly: laptop base + lid) is one whole object: check it alone.
+        # Unlabelled single-part items of one class under one parent (LaptopBase, LaptopScreen) are parts of
+        # one object: check their union.
+        wholes = [e for e in group if e.get("parts", 1) > 1 or cls == "can"]
+        loose: dict[str, list[dict]] = {}
+        for e in group:
+            if e not in wholes:
+                loose.setdefault(e["path"].rsplit("/", 1)[0], []).append(e)
+        group = wholes + [
+            {
+                "path": " + ".join(e["path"] for e in parts),
+                "min_m": [min(e["min_m"][k] for e in parts) for k in range(3)],
+                "max_m": [max(e["max_m"][k] for e in parts) for k in range(3)],
             }
-            group = [union]
+            for parts in loose.values()
+        ]
         for e in group:
             size = [e["max_m"][k] - e["min_m"][k] for k in range(3)]
             horizontal = sorted(size[:2], reverse=True)

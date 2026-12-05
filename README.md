@@ -113,6 +113,57 @@ Building the compact robot also turned up two Isaac details: a PhysX articulatio
 
 `sim/franka_probe.py` checks NVIDIA's stock Franka pick-and-place on Antioch; it passed on Isaac 6.0.1 (cube placed 1.7 cm from target). `sim/mobile_probe.py` measures the Ridgeback + Franka (joint names, footprint, arm mount 0.30 m ahead of the base centre at 0.28 m) and checks base driving and arm IK.
 
+### Automatic Alloy follow-up for failed evaluations
+
+The evaluation runner processes each failed run after saving Antioch's summary. It uploads an MCAP and metadata to Alloy Storage, waits for ingestion, and asks the Alloy agent to diagnose the run from its `/result` record. If the trajectory is missing the export contains the available results. Successful runs skip the hand-off.
+
+Set `ALLOY_API_KEY` in the project environment or `.env` for Storage. On the runner, install the Codex CLI with app-server MCP support and authorize Alloy once:
+
+```sh
+codex mcp login -c 'mcp_servers.alloy.url="https://aus.usealloy.ai/mcp"' alloy
+```
+
+Each run directory holds `alloy-upload.json` (Storage key, file ID, conversation ID, or last error) and, once answered, `alloy-agent.json` (Alloy's answer and provenance). Agent questions use Alloy credits. To resume after a network, ingestion or authorization failure, run `uv run python -m pipeline alloy-failures outputs/<invocation_id>`. This reuses recorded uploads and conversations and skips completed answers.
+
+### Alloy missions (`pipeline alloy`)
+
+Each downloaded Antioch run becomes an Alloy mission: a folder holding `run.mcap`, `metadata.json` and `diagnosis.json`. `--upload` sends the first two to Alloy Storage using `alloy-sdk`, which reads `ALLOY_API_KEY` from `.env`:
+
+```bash
+uv run python -m pipeline alloy outputs/<invocation_id> --upload  # -> uploads/sdk-uploads/desk-eval/<scene>-<run>-<hash>/
+```
+
+**The MCAP.** Its messages are JSON, using the official Foxglove schemas and a ROS `DiagnosticArray`:
+
+- `/tf`: base and hand poses
+- `/scene`: desk, clutter, bin volume and the moving cans
+- `/task/state`: controller phase, positions, and hand–can and base–can distances
+- `/events`: phase changes, clutter contacts, per-can outcomes and failed checks
+- `/diagnostics`: shown under Alloy's Inspect → Diagnostics
+- `/diagnosis` and `/result`
+- `/camera/review`: review camera frames at 10 Hz
+
+Message times are the run's approximate wall-clock start plus simulation seconds.
+
+**metadata.json.** Flat filter keys: scene, robot, outcome, failure reasons, failed checks, `likely_cause` and `diagnosis_summary`.
+
+**The diagnosis.** For each can that did not reach the bin, it records:
+
+- the measured evidence, compared with the cans the same run cleared
+- hints labelled `controller` or `environment`
+- the counterfactual runs that would settle which one it is
+
+**Tested with Alloy on 5 December 2026.**
+
+- The SDK upload ingested in under a minute, and Inspect listed all topics with their schemas.
+- The sidecar's keys were attached to the recording.
+- The SDK upload lands in Storage only; it does not create a mission. Missions → Upload, with the same two files, does.
+- Alloy's agent, asked about the IMG_2125 run in Storage, reached the same diagnosis from `/events`, `/diagnosis` and `/task/state`, citing timestamps:
+  - can 2's descent was blocked at 51.0 s by the bottle contact (proxy)
+  - it missed the grasp pose by 3.2 cm, against at most 0.7 cm on the cleared cans
+  - it reached the can horizontally, to within 0.1 cm
+- The agent added one finding of its own: the controller went on to close and lift although the descent had failed, so there is no recovery step.
+
 ## AI tools used
 
 - Claude Code (Claude Opus 5.5): pipeline, scenario and test code, and planning.

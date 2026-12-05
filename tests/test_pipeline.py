@@ -224,3 +224,12 @@ def test_round_base_gap_ignores_yaw():
     desk = (-0.6, -0.4, 0.6, 0.4)
     for yaw in (0.0, math.pi / 4, 1.0):
         assert scenario.footprint_gap((0.0, -0.73), yaw, desk, compact) == pytest.approx(0.05)
+
+
+def test_resend_conflict_is_recognised():
+    from pipeline.__main__ import resend_conflict_invocation
+
+    message = ("submission replay changes the member at position 0: idempotency key "
+               "'c21ea1219381426cb537d33c8938b958:scenario:0' belongs to another scenario submission")
+    assert resend_conflict_invocation(Exception(message)) == "c21ea1219381426cb537d33c8938b958"
+    assert resend_conflict_invocation(Exception("conflict: something else")) is None

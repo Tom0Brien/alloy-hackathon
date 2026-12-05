@@ -47,3 +47,4 @@ build/
 !captures/**/*.usda
 captures/**/eval.log
 runs/
+alloy_missions/

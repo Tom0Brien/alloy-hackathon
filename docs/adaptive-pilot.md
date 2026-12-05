@@ -33,6 +33,19 @@ git worktree add --detach ../pipeline-checkout-<rev> <rev> && cp antioch.yaml ..
 uv run python -m adaptive.examples.antioch_pilot <batch.json> --pipeline-root ../pipeline-checkout-<rev> --dispatch ...
 ```
 
+**Antioch SDK resend conflicts.** The SDK sometimes resends a robot-run submission the platform already
+admitted. The platform refuses the resend (`Conflict: ... idempotency key '<invocation>:scenario:0' belongs to
+another scenario submission`) while the admitted run carries on. In the final-capture pilots this hit 3 of 6
+robot submissions. From this commit on, `pipeline.__main__.evaluate()` and `scene_check()` re-attach to the
+admitted invocation instead of crashing, after checking it is the same scenario, scene asset and version. They
+mark the summary `reattached`. For a batch pinned to an older commit, dispatch through the wrapper, which adds
+the same behaviour around that commit's `evaluate()` without changing the runner:
+
+```bash
+uv run python adaptive/examples/resilient_dispatch.py <batch.json> --pipeline-root ../pipeline-checkout-<rev> \
+    [--pilot-three] --results-dir <dir> --dispatch
+```
+
 Prefer generating new batches against the current commit. Commits before `ceb0198` have a `scene_check` that
 can stall ~5 min in image capture on a fresh session; the robot scenarios are unchanged since `23e5790`.
 

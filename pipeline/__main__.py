@@ -49,14 +49,24 @@ def scene_check(asset: str, version: str, timeout: str) -> bool:
     import antioch
 
     with antioch.Client() as client:
-        submission = client.scenario.run(
-            "scene_check", set={"scene_asset": asset, "scene_version": version}, timeout=timeout, stream=False
-        )
-        print(f"check   scene_check: invocation {submission.invocation_id}; waiting…")
-        (run,) = submission.wait().runs
-        out_dir = Path("outputs") / submission.invocation_id
         try:
-            client.scenario.download(invocation_id=submission.invocation_id, output=out_dir)
+            submission = client.scenario.run(
+                "scene_check", set={"scene_asset": asset, "scene_version": version}, timeout=timeout, stream=False
+            )
+            invocation = submission.invocation_id
+            print(f"check   scene_check: invocation {invocation}; waiting…")
+            (run,) = submission.wait().runs
+        except antioch.errors.Conflict as error:  # see resend_conflict_invocation
+            invocation = resend_conflict_invocation(error)
+            if invocation is None:
+                raise
+            print(f"check   SDK resend refused; re-attaching to admitted invocation {invocation} (no new run)")
+            (run,) = client.submission(invocation).wait().runs
+            if (run.scenario, (run.results or {}).get("scene_asset")) != ("scene_check", asset):
+                raise RuntimeError(f"invocation {invocation} is not this scene's scene_check") from error
+        out_dir = Path("outputs") / invocation
+        try:
+            client.scenario.download(invocation_id=invocation, output=out_dir)
         except Exception as error:  # noqa: BLE001
             print(f"warning: artifact download failed: {error}", file=sys.stderr)
     checks = (run.results or {}).get("checks", [])
@@ -67,6 +77,21 @@ def scene_check(asset: str, version: str, timeout: str) -> bool:
     (out_dir / "scene_check.json").parent.mkdir(parents=True, exist_ok=True)
     (out_dir / "scene_check.json").write_text(json.dumps({"outcome": str(run.outcome), "results": run.results}, indent=2, default=str))
     return passed
+
+
+RESEND_CONFLICT = r"idempotency key '([0-9a-f]+):scenario:\d+' belongs to another scenario submission"
+
+
+def resend_conflict_invocation(error: Exception) -> str | None:
+    """The invocation an SDK resend collided with, if ``error`` is that known Antioch conflict.
+
+    The SDK sometimes resends a submission the platform already admitted; the platform refuses the resend
+    ("submission replay changes the member ...") while the admitted run carries on.
+    """
+    import re
+
+    match = re.search(RESEND_CONFLICT, str(error))
+    return match.group(1) if match else None
 
 
 def evaluate(
@@ -80,11 +105,26 @@ def evaluate(
     if drop_patterns:
         params["drop_pattern"] = drop_patterns
     count = seeds * max(1, len(drop_patterns))
+    reattached = None
     with antioch.Client() as client:
-        submission = client.scenario.run(scenario, set=params, timeout=timeout, stream=False)
-        print(f"eval    {scenario}: invocation {submission.invocation_id} ({count} run(s)); waiting…")
-        outcome = submission.wait()
-        out_dir = Path("outputs") / submission.invocation_id
+        try:
+            submission = client.scenario.run(scenario, set=params, timeout=timeout, stream=False)
+            invocation = submission.invocation_id
+            print(f"eval    {scenario}: invocation {invocation} ({count} run(s)); waiting…")
+            outcome = submission.wait()
+        except antioch.errors.Conflict as error:
+            invocation = resend_conflict_invocation(error)
+            if invocation is None:
+                raise
+            print(f"eval    SDK resend refused; re-attaching to admitted invocation {invocation} (no new run)")
+            outcome = client.submission(invocation).wait()
+            for run in outcome.runs:
+                results = run.results or {}
+                if (run.scenario, results.get("scene_asset"), results.get("scene_version")) != (scenario, asset, version):
+                    raise RuntimeError(f"invocation {invocation} is not this scene's {scenario} run") from error
+            reattached = {"reason": "SDK resend of the admitted submission was refused (Conflict)",
+                          "invocation_id": invocation}
+        out_dir = Path("outputs") / invocation
         out_dir.mkdir(parents=True, exist_ok=True)
         runs = []
         for run in outcome.runs:
@@ -103,13 +143,18 @@ def evaluate(
                 }
             )
         try:
-            client.scenario.download(invocation_id=submission.invocation_id, output=out_dir)
+            client.scenario.download(invocation_id=invocation, output=out_dir)
         except Exception as error:  # noqa: BLE001 - the summary is still useful without artifacts
             print(f"warning: artifact download failed: {error}", file=sys.stderr)
     for r in runs:
         r["video"] = ensure_video(out_dir / r["run_id"])
-    summary = {"scene_asset": asset, "scene_version": version, "invocation_id": submission.invocation_id, "runs": runs}
+    summary = {"scene_asset": asset, "scene_version": version, "invocation_id": invocation, "runs": runs}
+    if reattached:
+        summary["reattached"] = reattached
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+    from pipeline.alloy_failures import process_failures
+
+    process_failures(out_dir, summary)
     print_table(runs)
     print(f"summary {out_dir / 'summary.json'}")
     return summary
@@ -188,8 +233,34 @@ def main(argv: list[str] | None = None) -> int:
     ingest.add_argument("--check", action="store_true", help="publish, then run scene_check (implies --push)")
     ingest.add_argument("--eval", action="store_true", help="publish, check, then evaluate the robot (implies --check)")
     _add_eval_args(ingest)
+    alloy = commands.add_parser("alloy", help="export downloaded runs as Alloy missions (.mcap + metadata.json)")
+    alloy.add_argument("invocation", help="outputs/<invocation_id> (with summary.json and run folders)")
+    alloy.add_argument("--out", default="alloy_missions", help="missions are written to <out>/<scene>-<run>/")
+    alloy.add_argument("--video-hz", type=float, default=10.0, help="review camera frame rate in the MCAP (0: none)")
+    alloy.add_argument("--upload", action="store_true", help="upload each mission to Alloy Storage (ALLOY_API_KEY in .env)")
+    retry = commands.add_parser("alloy-failures", help="resume failed-run uploads and agent diagnoses")
+    retry.add_argument("invocation", type=Path)
     args = parser.parse_args(argv)
 
+    if args.command == "alloy-failures":
+        from pipeline.alloy_failures import process_failures
+
+        summary = json.loads((args.invocation / "summary.json").read_text())
+        return 0 if process_failures(args.invocation, summary) else 1
+
+    if args.command == "alloy":
+        from pipeline.alloy_export import export_invocation, upload_mission
+
+        for mission in export_invocation(Path(args.invocation), Path(args.out), args.video_hz):
+            size = mission.mcap.stat().st_size / 2**20
+            print(f"alloy   {mission.folder}  ({size:.1f} MiB)  {mission.metadata['diagnosis_summary']}")
+            if args.upload:
+                uploaded = upload_mission(mission)
+                if uploaded.get("already_uploaded"):
+                    print(f"upload  {uploaded['prefix']}  already uploaded (same export)")
+                else:
+                    print(f"upload  {uploaded['prefix']}  ({len(uploaded['keys'])} files, {uploaded['bytes'] / 2**20:.1f} MiB)")
+        return 0
     if args.command == "ingest":
         return _ingest(args)
     if args.command == "build":

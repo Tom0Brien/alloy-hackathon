@@ -64,8 +64,11 @@ def openai_plan(payload):
 
 
 def load_dotenv_key(path=None):
-    """Use OPENAI_API_KEY from the repository's .env when the environment lacks it (as capture/server.py does)."""
-    if os.environ.get("OPENAI_API_KEY"):
+    """Use OPENAI_API_KEY from the repository's .env when the environment does not define it at all.
+
+    An explicitly set value, even an empty one, is respected: setting OPENAI_API_KEY="" means no key.
+    """
+    if "OPENAI_API_KEY" in os.environ:
         return
     from pathlib import Path
 
