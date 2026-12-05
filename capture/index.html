@@ -11,10 +11,19 @@
 <fieldset><legend>Desk reference size (optional)</legend>
 <label>Width, left to right (cm)<input id="refWidth" type="number" min="0.01" step="any" placeholder="e.g. 120"></label>
 <label>Depth, front to back (cm)<input id="refDepth" type="number" min="0.01" step="any" placeholder="e.g. 60"></label>
+<label>Height above the floor (cm)<input id="refHeight" type="number" min="30" max="110" step="any" placeholder="e.g. 74"></label>
 </fieldset>
 <p><button id="detect" disabled>Generate scene</button></p>
 <p id="aiStatus" aria-live="polite"></p>
-<div id="review" hidden><img id="rendered" alt="Top, front and oblique collision geometry" style="width:100%;height:auto"><p id="assessment"></p><p id="connections"></p><button id="aiSave">Download scene</button></div>
+<div id="review" hidden><img id="rendered" alt="Top, front and oblique collision geometry" style="width:100%;height:auto"><p id="assessment"></p><p id="connections"></p><button id="aiSave">Download scene</button>
+<fieldset><legend>Evaluate with a robot</legend>
+<label>Scene name<input id="sceneName" type="text" maxlength="60" style="width:220px"></label>
+<label>Robot<select id="robot"><option value="compact_franka">Compact mobile manipulator</option><option value="franka_pedestal">Franka beside the desk</option><option value="ridgeback_franka">Ridgeback + Franka</option></select></label>
+<label>Seeds<input id="seeds" type="number" min="1" max="10" value="1"></label>
+<p style="flex-basis:100%;margin:0"><button id="pipeSave">Save to pipeline</button> <button id="pipeRun" disabled>Run on Antioch</button></p>
+<pre id="pipeOut" hidden style="flex-basis:100%;white-space:pre-wrap;background:#fff;border:1px solid #ccd;padding:8px;max-height:360px;overflow:auto"></pre>
+<video id="pipeVideo" hidden controls style="flex-basis:100%"></video>
+</fieldset></div>
 <details><summary>Manual laptop capture</summary>
 <fieldset><legend>Measurements</legend>
 <label>Desk width (cm)<input id="width" type="number" min="1" step="any"></label>
@@ -24,4 +33,4 @@
 <p>Mark the desk corners in order around the edge. The near-left corner becomes the origin and the desktop surface is at zero height. A vertical screen is 90°.</p>
 <p id="status" aria-live="polite">Choose a file to start.</p><div id="stage"><canvas id="view" hidden></canvas></div>
 <button id="undo" disabled>Undo point</button> <button id="save" disabled>Download USD scene</button>
-</details><script src="geometry.js?v=overhead-2"></script><script src="video.js?v=overhead-2"></script><script src="ui.js?v=overhead-2"></script><script src="objects.js?v=overhead-2"></script></html>
+</details><script src="geometry.js?v=pipeline-1"></script><script src="video.js?v=pipeline-1"></script><script src="ui.js?v=pipeline-1"></script><script src="objects.js?v=pipeline-1"></script></html>

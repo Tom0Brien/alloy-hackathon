@@ -1415,13 +1415,16 @@ def clear_desk_mobile(
 
 @antioch.scenario(
     tags=["scene-check"],
-    config=antioch.SimulationConfig(physics_dt=1 / 120, render_dt=1 / 60, viewport_updates=True),
+    # Same timing as the robot scenarios (physics = render = 60 Hz): with 120 Hz physics the end-of-run
+    # Replicator capture stalled for ~5 min on fresh sessions ("renderer failed to advance").
+    config=antioch.SimulationConfig(physics_dt=1 / 60, render_dt=1 / 60),
 )
 def scene_check(
     run: antioch.ScenarioRun,
     scene_asset: str = "desk-eval/simple-desk",
     scene_version: str = "",
     settle_s: float = antioch.param(2.0, ge=0.5, le=10.0, description="Seconds to let everything settle"),
+    save_images: bool = antioch.param(False, description="Save perspective/top stills (slow on a cold session)"),
 ) -> None:
     """Drop probes on the desk and let the scene settle with no robot: separates scene problems from robot failures."""
     import json
@@ -1491,7 +1494,7 @@ def scene_check(
     world.reset()
     # Render while settling, as the robot scenarios do: on a fresh session a renderer that has never produced
     # a frame makes the final Replicator capture stall for minutes ("renderer failed to advance").
-    for _ in range(int(settle_s * 120)):
+    for _ in range(int(settle_s * 60)):
         run.raise_if_cancelled()
         world.step(render=True)
 
@@ -1539,6 +1542,8 @@ def scene_check(
             "obstacles": [box["name"] for box in task["obstacles"]],
         }
     )
+    if not save_images:
+        return
     output = Path("outputs/scene-check")
     output.mkdir(parents=True, exist_ok=True)
     points = [(xmin, ymin), (xmax, ymax), (goal_min[0], goal_min[1]), tuple(task["mount"][:2])]

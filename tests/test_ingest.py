@@ -58,7 +58,7 @@ def test_name_heuristics_without_role_map(tmp_path):
     found = roles(result.usd_path)
     assert found["support"] == ["/Scene/Capture/Desktop"]
     assert len(found["clutter"]) == 2
-    assert sum("no role label" in w for w in result.warnings) == 2
+    assert sum("no labels" in w for w in result.warnings) == 2
 
 
 def test_can_on_the_laptop_is_rejected(tmp_path):
@@ -122,7 +122,7 @@ def test_labelled_rotated_capture_is_normalised(tmp_path):
     captured_can = stage.GetPrimAtPath("/Scene/Capture/Can_0")
     assert not captured_can or not captured_can.IsActive()  # replaced by the rigid stand-in (flatten drops it)
     assert roles(result.usd_path)["target"] == ["/Scene/Cans/Can_0"]
-    assert not any("role label" in w or "capture:" in w for w in result.warnings)
+    assert not any("no labels" in w or "capture:" in w for w in result.warnings)
 
 
 def test_unsupported_schema_is_rejected(tmp_path):

@@ -1,0 +1,6 @@
+{
+  "name": "emulated-desk",
+  "robot": {
+    "type": "compact_franka"
+  }
+}

@@ -2,7 +2,32 @@
 
 Our Alloy Robotics hackathon project turns photos of a real workstation into repeatable tests of a robot policy. Our task is clearing empty drink cans off a desk into a bin. Three robots share one pipeline: a Franka Panda arm on a pedestal beside the desk (bin on the desk), and two mobile manipulators that drive to each can, pick it from the nearest desk edge and carry it to a bin on the floor: a compact indoor robot (our own simple 0.56 m round base with a Franka on a column, the default) and a Clearpath Ridgeback + Franka. We picked the Franka over the SO-101 because Isaac Sim 6.0.1 ships a working Franka IK and gripper controller. We want to know how often the robot succeeds, which layouts expose failures, and whether the test set actually exercises difficult cases.
 
-**Status** — The scene → Antioch evaluation pipeline runs end to end on a hand-authored desk scene (see [Run the pipeline](#run-the-pipeline)). Photo capture, layout variations and policy training below are still to do. We have no measured success rate yet.
+**Status (1.0)** — Photo or video → reconstructed scene → Antioch scene check → robot evaluation runs end to end. It has been checked with an emulated capture-tool export and with hand-authored scenes; the first real video capture is next. Layout variations and policy training are still to do, and there is no measured success rate yet.
+
+## 1.0 quickstart: photo/video → robot evaluation
+
+```bash
+uv sync
+uv run python scripts/setup_project.py && uv run antioch auth login && uv run antioch setup   # once per checkout
+echo 'OPENAI_API_KEY=sk-...' > .env                                                           # once; git-ignored
+uv run python capture/server.py                                                               # open http://127.0.0.1:8765
+```
+
+1. **Capture**: pick a photo or a walkaround video of the desk, enter the desk size if known, and **its height above the floor**. Click **Generate scene**. The vision model reconstructs the tabletop and its objects, and reviews renders against your frames.
+2. **Save to pipeline**: writes `captures/<name>/scene.usda` and validates it with `pipeline ingest`. The panel shows which objects became targets (cans), clutter and obstacles, or why the scene was rejected.
+3. **Run on Antioch**: publishes the scene, runs `scene_check`, then evaluates the chosen robot, and shows the log and the run's video when done. From a terminal:
+   `uv run python -m pipeline ingest captures/<name>/scene.usda --robot compact_franka --eval --seeds 3`
+
+Results land in `outputs/<invocation>/` (`summary.json`, per-run `video.mp4`, trajectory, telemetry).
+
+| Piece | Where | Owns |
+| --- | --- | --- |
+| Capture tool | `capture/` (`server.py` vision + review loop, `objects.js` USD export) | What the scene looks like: geometry, scale, what each object is (`semantic:class`) |
+| Interface | [docs/scene-interface.md](docs/scene-interface.md) | The USD contract between them |
+| Ingest | `pipeline/ingest.py` | Validation, frame normalisation, physics, which classes are targets (`--targets`, default `can`) |
+| Evaluation | `sim/clear_desk.py` (`scene_check`, `clear_desk`, `clear_desk_mobile`) | Is the scene sound? Can the robot clear it? Why not? |
+
+`uv run pytest` covers both sides, including `tests/test_capture_integration.py`. That test runs the capture tool's real exporter (needs `node`) on a stored model response and ingests the result, so changes to the capture tool that break the handoff fail it.
 
 ## Run the pipeline
 
@@ -144,7 +169,7 @@ The prototype fits rectangular geometry using a planar perspective transform. Us
 
 The capture covers the tabletop surface and the objects it carries. Photograph the outline from above and include an angled view for object heights and laptop lid tilt.
 
-Set `OPENAI_API_KEY=your-key` in a local `.env` file at the repository root (ignored by Git), then run `uv run --with pillow --with numpy python capture/server.py` from the repository and open http://127.0.0.1:8765. The optional `OPENAI_MODEL` variable selects a vision model supporting Responses structured outputs (default `gpt-4.1`). Pick a photo or a walkaround video. For video, the browser samples 20 frames across the clip. On Generate, it sends a numbered contact sheet to select the most overhead usable frame, then includes that full-resolution sampled view first alongside up to five distinct walkaround views. If no overhead view exists it labels the best available layout view. Click **Generate scene** to analyze those views together. Review the returned part names and download one USD scene. For a single-frame comparison, pause the video and select **Use only this frame**. You may supply desk width, depth, or both in centimetres. The selected images and any reference dimensions are submitted; the exported desktop uses the supplied dimensions exactly. API usage is billed to the configured account.
+Set `OPENAI_API_KEY=your-key` in a local `.env` file at the repository root (ignored by Git), then run `uv run python capture/server.py` from the repository and open http://127.0.0.1:8765. The optional `OPENAI_MODEL` variable selects a vision model supporting Responses structured outputs (default `gpt-4.1`). Pick a photo or a walkaround video. For video, the browser samples 20 frames across the clip. On Generate, it sends a numbered contact sheet to select the most overhead usable frame, then includes that full-resolution sampled view first alongside up to five distinct walkaround views. If no overhead view exists it labels the best available layout view. Click **Generate scene** to analyze those views together. Review the returned part names and download one USD scene. For a single-frame comparison, pause the video and select **Use only this frame**. You may supply desk width, depth, or both in centimetres. The selected images and any reference dimensions are submitted; the exported desktop uses the supplied dimensions exactly. API usage is billed to the configured account.
 
 The model estimates desk dimensions, object poses and angles from the selected views. Keep the desk still and move the camera. Multi-view inference estimates geometry without calibrated triangulation. Each predicted part becomes a static box or cylinder collider. Single-view estimates can miss objects, guess occluded surfaces, or misjudge clearance; compare task-critical dimensions with physical measurements before using the scene for evaluation.
 

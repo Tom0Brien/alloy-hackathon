@@ -1,8 +1,16 @@
-"""Local capture UI and server-side OpenAI vision adapter (Pillow renders collision previews)."""
+"""Local capture UI and server-side OpenAI vision adapter (Pillow renders collision previews).
+
+Also hands scenes to the evaluation pipeline: /api/save writes the exported USD to captures/<name>/ and
+validates it with `python -m pipeline ingest`; /api/run starts the Antioch scene check + robot evaluation
+in the background and /api/run?name=... reports its progress.
+"""
 import json
 import math
 import os
 import re
+import subprocess
+import sys
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -11,6 +19,13 @@ from urllib.request import Request, urlopen
 from scene_review import geometry_checks, render_scene, separate_loose_items
 
 ROOT = Path(__file__).resolve().parent
+REPO = ROOT.parent
+CAPTURES = REPO / "captures"
+ROBOTS = ("compact_franka", "franka_pedestal", "ridgeback_franka")
+# What each object is. The evaluation decides which classes are targets (e.g. cans), not the capture.
+CATEGORIES = ["can", "bottle", "cup", "mug", "glass", "laptop", "keyboard", "mouse", "monitor", "phone",
+              "tablet", "book", "notebook", "paper", "pen", "box", "bin", "tray", "plant", "lamp",
+              "headphones", "speaker", "cable", "bag", "food", "toy", "tool", "other"]
 PORT = int(os.environ.get("CAPTURE_PORT", "8765"))
 MAX_CORRECTIONS = 25
 FIELDS = ("x", "y", "z", "width", "depth", "height", "yaw", "tilt")
@@ -26,7 +41,7 @@ def numbers(names):
 
 
 REVIEW_OBJECT = record({**properties, "rests_on_table": {"type":"boolean"},
-    "tabletop_item": {"type":"boolean"}})
+    "tabletop_item": {"type":"boolean"}, "category": {"type": "string", "enum": CATEGORIES}})
 
 SCHEMA = record({
     **numbers("desk_width_cm desk_depth_cm"),
@@ -46,7 +61,8 @@ PROMPT = """Reconstruct ONLY the foreground tabletop surface and the objects on 
 components of those objects, such as a laptop lid or the walls of a bin. Ignore the underside,
 pedestal, table legs, feet, floor, people and background in all views and all reviews.
 Classify generic parts with tabletop_item=true only for items in that scope. A bare surface is valid.
-Give every instance a unique name. Report visible physical connections between object parts
+Give every instance a unique name and a category from the list (any drink can is "can"; use "other"
+only if nothing fits). Report visible physical connections between object parts
 (e.g. a handle fastened to a bin) in attachments. Mere contact is not a fixed connection.
 Use exact part names; "Desktop" is reserved. Each child has at most one parent.
 Laptop hinges are added automatically. Use cylinder for a round/oval top and box for rectangular.
@@ -78,7 +94,7 @@ def laptop_parts(laptop):
     # The hinge is the midpoint of the screen's bottom edge. Lift by the
     # vertical half-thickness so even a closed lid sits flush on the base.
     hinge_z = base + thickness * abs(math.cos(opening)) / 2
-    common = {"shape": "box", "width": width, "yaw": laptop["yaw"]}
+    common = {"shape": "box", "width": width, "yaw": laptop["yaw"], "category": "laptop"}
     return [
         dict(common, name=laptop["name"]+"_base", x=laptop["x"], y=laptop["y"],
              z=base/2, depth=depth, height=base, tilt=0),
@@ -219,6 +235,69 @@ def api_key():
     return None
 
 
+def slug(text):
+    value = re.sub(r"[^a-z0-9-]+", "-", str(text).lower()).strip("-")[:60]
+    if not value:
+        raise ValueError("Give the scene a name.")
+    return value
+
+
+def save_scene(body):
+    """Write the exported USD to captures/<name>/scene.usda and validate it with pipeline ingest."""
+    name, usda, robot = slug(body.get("name", "")), body.get("usda"), body.get("robot", "compact_franka")
+    if not isinstance(usda, str) or not usda.startswith("#usda 1.0") or len(usda) > 5_000_000:
+        raise ValueError("Expected the exported USD text.")
+    if robot not in ROBOTS:
+        raise ValueError(f"Robot must be one of {ROBOTS}.")
+    folder = CAPTURES / name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "scene.usda"
+    path.write_text(usda)
+    sidecar = folder / "scene.ingest.json"
+    sidecar.write_text(json.dumps({"name": name, "robot": {"type": robot}}, indent=2))
+    proc = subprocess.run([sys.executable, "-m", "pipeline", "ingest", str(path.relative_to(REPO)), "--robot", robot],
+                          cwd=REPO, capture_output=True, text=True, timeout=120, check=False)
+    report = REPO / "build" / f"{name}.ingest.json"
+    return {"saved": str(path.relative_to(REPO)), "ok": proc.returncode == 0, "exit_code": proc.returncode,
+            "output": (proc.stdout + proc.stderr).strip(),
+            "report": json.loads(report.read_text()) if proc.returncode == 0 and report.exists() else None,
+            "command": f"uv run python -m pipeline ingest {path.relative_to(REPO)} --robot {robot} --eval --seeds 1"}
+
+
+RUNS = {}  # name -> (process, log path, start time)
+
+
+def start_run(body):
+    """Publish, scene-check and evaluate a saved scene on Antioch in the background."""
+    name, robot = slug(body.get("name", "")), body.get("robot", "compact_franka")
+    seeds = int(body.get("seeds", 1))
+    if robot not in ROBOTS or not 1 <= seeds <= 10:
+        raise ValueError("Choose a valid robot and 1 to 10 seeds.")
+    path = CAPTURES / name / "scene.usda"
+    if not path.exists():
+        raise ValueError("Save the scene to the pipeline first.")
+    if name in RUNS and RUNS[name][0].poll() is None:
+        raise ValueError("This scene is already running.")
+    log = CAPTURES / name / "eval.log"
+    handle = log.open("w")
+    proc = subprocess.Popen([sys.executable, "-u", "-m", "pipeline", "ingest", str(path.relative_to(REPO)), "--robot", robot,
+                             "--eval", "--seeds", str(seeds)], cwd=REPO, stdout=handle, stderr=subprocess.STDOUT)
+    RUNS[name] = (proc, log, time.time())
+    return run_status(name)
+
+
+def run_status(name):
+    name = slug(name)
+    if name not in RUNS:
+        raise ValueError("No run started for this scene in this server session.")
+    proc, log, started = RUNS[name]
+    text = log.read_text() if log.exists() else ""
+    code = proc.poll()
+    videos = re.findall(r"video (\S+\.mp4)", text)
+    return {"name": name, "running": code is None, "exit_code": code, "elapsed_s": round(time.time() - started),
+            "log": text[-6000:], "videos": videos}
+
+
 class Handler(SimpleHTTPRequestHandler):
     def end_headers(self):
         # The local generator is frequently updated while a browser tab is open.
@@ -233,12 +312,41 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_GET(self):
+        if self.path.startswith("/api/run?"):
+            from urllib.parse import parse_qs, urlparse
+            try:
+                return self.reply(200, run_status(parse_qs(urlparse(self.path).query).get("name", [""])[0]))
+            except ValueError as error:
+                return self.reply(400, {"error": str(error)})
+        if self.path.startswith("/outputs/") and self.path.endswith(".mp4"):
+            video = (REPO / self.path.lstrip("/")).resolve()
+            if (REPO / "outputs").resolve() in video.parents and video.exists():
+                data = video.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return None
+            return self.reply(404, {"error": "No such video."})
+        return super().do_GET()
+
     def do_POST(self):
         origin = f"http://127.0.0.1:{PORT}"
-        if self.path not in ("/api/objects", "/api/layout-view"):
+        if self.path not in ("/api/objects", "/api/layout-view", "/api/save", "/api/run"):
             return self.reply(404, {"error": "Unknown endpoint."})
         if self.headers.get("Origin") != origin or self.headers.get("Host") != f"127.0.0.1:{PORT}":
             return self.reply(403, {"error": "Open the local capture server."})
+        if self.path in ("/api/save", "/api/run"):
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 < size <= 6_000_000:
+                    return self.reply(413, {"error": "Scene is too large or empty."})
+                body = json.loads(self.rfile.read(size))
+                return self.reply(200, save_scene(body) if self.path == "/api/save" else start_run(body))
+            except (ValueError, TypeError, subprocess.TimeoutExpired) as error:
+                return self.reply(400, {"error": str(error)})
         try:
             size = int(self.headers.get("Content-Length", 0))
             if not 0 < size <= 12_000_000:

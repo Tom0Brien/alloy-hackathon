@@ -183,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     ingest.add_argument("capture", help="the reconstruction pipeline's .usda/.usdz")
     ingest.add_argument("--sidecar", help="<capture>.ingest.json by default, if present")
     ingest.add_argument("--robot", help="franka_pedestal | compact_franka | ridgeback_franka (default: sidecar, else pedestal)")
+    ingest.add_argument("--targets", help="comma-separated object classes to clear (default: the sidecar's, else can)")
     ingest.add_argument("--push", action="store_true", help="publish the scene to Antioch")
     ingest.add_argument("--check", action="store_true", help="publish, then run scene_check (implies --push)")
     ingest.add_argument("--eval", action="store_true", help="publish, check, then evaluate the robot (implies --check)")
@@ -213,7 +214,10 @@ def _ingest(args) -> int:
     from pipeline.ingest import IngestError, ingest_capture
 
     try:
-        result = ingest_capture(args.capture, sidecar=args.sidecar, robot=args.robot)
+        result = ingest_capture(
+            args.capture, sidecar=args.sidecar, robot=args.robot,
+            targets=[t.strip() for t in args.targets.split(",") if t.strip()] if args.targets else None,
+        )
     except IngestError as error:
         print(f"ingest  REJECTED: {error}", file=sys.stderr)
         return 2

@@ -39,13 +39,32 @@ SEMANTIC_CLASS = "semantic:class"
 SEMANTIC_CONFIDENCE = "semantic:confidence"
 CAPTURE_ROLES = ("support", "target", "clutter", "obstacle", "goal", "visual", "floor")
 
-# Name heuristics, used only when a prim has no semantic:role and the sidecar does not map it.
-NAME_HINTS = (
-    ("support", r"desk|table|worktop|bench"),
-    ("floor", r"floor|ground"),
-    ("target", r"\bcan\b|^can|_can|soda|redbull|bottle"),
-    ("goal", r"\bbin\b|^bin|trash|waste|recycl"),
+# Class -> role for objects without semantic:role. Which classes are *targets* is the task's choice
+# (``targets``), not the capture's: the reconstruction says what an object is, the evaluation what to move.
+CLASS_ROLES = (
+    ("support", r"^(desk|desktop|table|tabletop|worktop|bench)$"),
+    ("floor", r"^(floor|ground)$"),
 )
+DEFAULT_TARGETS = ("can",)
+
+
+def object_class(prim: Usd.Prim) -> str:
+    """semantic:class, else a class from the prim name: capture-tool prefixes, instance numbers and part
+    suffixes removed (``Object_3_red_bull_can_2`` -> ``red_bull_can``, ``LaptopBase`` -> ``laptop``)."""
+    label = _label(prim, SEMANTIC_CLASS)
+    if label:
+        return str(label).lower()
+    name = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", prim.GetName()).lower()
+    name = re.sub(r"^(object|assembly)_\d+_?", "", name)
+    name = re.sub(r"(_?\d+)+$", "", name)
+    name = re.sub(r"_?(base|screen|top|lid|body|part)$", "", name)
+    return name.strip("_") or prim.GetName().lower()
+
+
+def is_target(cls: str, targets) -> bool:
+    """Whether a class names a target: a whole word of it matches (``red_bull_can`` is a can, ``candle`` is not)."""
+    words = set(re.split(r"[^a-z0-9]+", cls.lower()))
+    return any(t.lower() in words or cls.lower() == t.lower() for t in targets)
 # Plausible sizes (sorted horizontal dims, height) per class; a mismatch is a warning, not an error.
 CLASS_PRIORS = {
     "laptop": {"footprint": ((0.24, 0.42), (0.16, 0.30))},
@@ -173,8 +192,10 @@ def check_file(stage: Usd.Stage, path: Path) -> list[str]:
     return warnings
 
 
-def assign_roles(stage: Usd.Stage, sidecar_roles: dict[str, str]) -> tuple[list[Item], list[str]]:
-    """One Item per labelled prim (its subtree included) or per unlabelled leaf gprim."""
+def assign_roles(stage: Usd.Stage, sidecar_roles: dict[str, str], targets=DEFAULT_TARGETS) -> tuple[list[Item], list[str]]:
+    """One Item per labelled prim (semantic:role or semantic:class; its subtree included) or per unlabelled
+    leaf gprim. Role: semantic:role, else the sidecar, else from the class (support / floor / target classes),
+    else left empty for the caller to infer from position (clutter on the desk, obstacle on the floor)."""
     cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.proxy])
     items, warnings = [], []
     it = iter(Usd.PrimRange(stage.GetDefaultPrim()))
@@ -185,15 +206,17 @@ def assign_roles(stage: Usd.Stage, sidecar_roles: dict[str, str]) -> tuple[list[
         role, source = _label(prim, SEMANTIC_ROLE), "semantic"
         if role is None and path in sidecar_roles:
             role, source = sidecar_roles[path], "sidecar"
-        if role is None and not prim.IsA(UsdGeom.Gprim):
+        labelled = role is not None or _label(prim, SEMANTIC_CLASS) is not None
+        if not labelled and not prim.IsA(UsdGeom.Gprim):
             continue  # an unlabelled group: look at its children
+        cls = object_class(prim)
         if role is None:
-            name = prim.GetName().lower()
-            role = next((r for r, pattern in NAME_HINTS if re.search(pattern, name)), None)
-            source = "name" if role else "default"
+            role = next((r for r, pattern in CLASS_ROLES if re.search(pattern, cls)), None)
+            if role is None and is_target(cls, targets):
+                role = "target"
+            source = "class" if _label(prim, SEMANTIC_CLASS) else ("name" if role else "default")
         if role is not None and role not in CAPTURE_ROLES:
             raise IngestError(f"{path}: semantic:role {role!r} is not one of {CAPTURE_ROLES}")
-        cls = _label(prim, SEMANTIC_CLASS) or re.sub(r"(base|screen|top|lid|body)$", "", prim.GetName().lower()) or prim.GetName().lower()
         items.append(
             Item(
                 path, role or "", str(cls), source, _label(prim, SEMANTIC_CONFIDENCE),
@@ -213,6 +236,7 @@ def ingest_capture(
     capture: str | Path,
     sidecar: str | Path | None = None,
     robot: str | None = None,
+    targets=None,
     out_dir: str | Path = "build",
     name: str | None = None,
 ) -> IngestResult:
@@ -224,7 +248,8 @@ def ingest_capture(
     if stage is None:
         raise IngestError(f"{capture}: cannot open as USD")
     warnings = check_file(stage, capture)
-    items, role_warnings = assign_roles(stage, side.get("roles", {}))
+    targets = tuple(targets or side.get("targets_classes") or DEFAULT_TARGETS)
+    items, role_warnings = assign_roles(stage, side.get("roles", {}), targets)
     warnings += role_warnings
 
     supports = [i for i in items if i.role == "support"]
@@ -286,7 +311,8 @@ def ingest_capture(
             if item.role == "":
                 on_desk = box_lo[2] >= desk_height - 0.02 and abs((box_lo[0] + box_hi[0]) / 2) <= half_x and abs((box_lo[1] + box_hi[1]) / 2) <= half_y
                 item.role = ROLE_CLUTTER if on_desk else ROLE_OBSTACLE
-                warnings.append(f"{item.path}: no role label; treated as {item.role} from its position")
+                if item.source == "default":  # labelled classes are expected to resolve this way
+                    warnings.append(f"{item.path}: no labels; treated as {item.role} from its position")
             block = Block(item.cls or Path(item.path).name, tuple(round(v, 4) for v in box_lo), tuple(round(v, 4) for v in box_hi))
             if item.role == ROLE_CLUTTER:
                 clutter.append((item, block))
@@ -308,13 +334,15 @@ def ingest_capture(
             }
         )
     warnings += _prior_warnings(entries)
+    if any(p.IsA(UsdGeom.Cylinder) for p in Usd.PrimRange(stage.GetPrimAtPath(desk.path))):
+        warnings.append("round desk: the evaluation treats it as its bounding rectangle when parking a mobile robot")
 
     # Targets: captured ones become rigid stand-ins; the sidecar can add more (capture frame XY).
     cans = []
     for item, block in targets:
         sx, sy, sz = (block.max[k] - block.min[k] for k in range(3))
-        if item.cls not in ("can", "bottle", "cup", ""):
-            warnings.append(f"{item.path}: class {item.cls!r} is modelled as a cylinder")
+        if item.cylinder is None:
+            warnings.append(f"{item.path}: class {item.cls!r} is not an upright cylinder; modelled as one from its bounding box")
         radius, height = item.cylinder if item.cylinder else ((sx + sy) / 4, sz)
         cans.append(
             {
@@ -336,7 +364,10 @@ def ingest_capture(
             }
         )
     if not cans:
-        raise IngestError("no targets: label each movable object semantic:role = 'target', or list them in the sidecar")
+        raise IngestError(
+            f"no targets of class {list(targets)}: label objects semantic:class (e.g. 'can'), pass --targets, "
+            "or list them in the sidecar"
+        )
 
     robot_type = robot or side.get("robot", {}).get("type") or ROBOT_FRANKA_PEDESTAL
     if robot_type not in SCENARIO_FOR_ROBOT:

@@ -1,7 +1,8 @@
 # Scene interface: reconstructed desk → evaluation
 
-**Status:** draft for agreement between the reconstruction pipeline and the evaluation pipeline, revised after
-reviewing its first output, `workspace.usda` (see [Prototype review](#prototype-review-workspaceusda)).
+**Status:** 1.0. The capture tool in `capture/` (merged from `feature/scene-variations`) writes this format:
+semantic classes, desk height as `desk_eval:floor_z`, and capture metadata. Earlier revisions were based on
+its first output, `workspace.usda` (see [Prototype review](#prototype-review-workspaceusda)).
 The evaluation side is implemented: `pipeline ingest` (`pipeline/ingest.py`), the `scene_check` scenario, and
 `clutter` / `obstacle` support in both robot scenarios. The prototype runs end to end from
 `captures/workspace_proto/` with its sidecar.
@@ -76,8 +77,8 @@ is labelled.
 
 | Key | Values | Required |
 | --- | --- | --- |
-| `semantic:role` | `support` (the desk), `target` (objects to clear), `clutter` (fixed objects on the desk), `obstacle` (fixed objects on the floor), `goal` (a real bin to use), `visual` (looks only) | **yes**, on the top prim of each object |
-| `semantic:class` | free text, lower-case: `desk`, `can`, `laptop`, `mug`, `chair`, `bin`, … | yes |
+| `semantic:class` | lower-case: `desk`, `can`, `bottle`, `laptop`, `mug`, `chair`, `bin`, … (the capture tool uses a fixed category list) | **yes**, on the top prim of each object (an assembly's group) |
+| `semantic:role` | `support` (the desk), `target`, `clutter` (fixed, on the desk), `obstacle` (fixed, on the floor), `goal` (a real bin to use), `visual` (looks only) | on the desk (`support`); optional elsewhere |
 | `semantic:confidence` | 0–1 | recommended |
 | `semantic:instance` | stable id, e.g. `can_0` | recommended for targets |
 
@@ -95,6 +96,11 @@ is labelled.
 **Targets need their transform as `xformOp:translate`, `xformOp:orient` (or `rotateXYZ`), `xformOp:scale`**,
 not a single `xformOp:transform` matrix: the evaluation moves targets for its randomised trials by editing the
 translate op. Fixed prims (desk, clutter, obstacles) may keep `xformOp:transform`.
+
+**Targets are the evaluation's choice, not the capture's.** The reconstruction says what each object *is*
+(`semantic:class`). Ingest decides what the robot should move from the class: `--targets can` by default,
+matched by whole word, so `red_bull_can` is a can and `candle` is not. Other labelled objects become `clutter`
+on the desk or `obstacle` on the floor by position. An explicit `semantic:role` still overrides this.
 
 ### Capture metadata (`customData` on the default prim)
 
@@ -118,6 +124,7 @@ def Xform "Workspace" (
 | Key | Required | Notes |
 | --- | --- | --- |
 | `desk_eval:schema` | yes | Lets us reject files written for a different version of this spec |
+| `desk_eval:floor_z` | if the floor is not at z = 0 | Where the floor is in the file's frame. The capture tool writes `-desk height` (its desktop is at z = 0), from the height entered in its UI |
 | `capture:id`, `capture:tool`, `capture:time` | yes | Every evaluation result carries these back to the scan |
 | `scale_check` | strongly recommended | A known object measured in the reconstruction; its error is reported with every result |
 | `floor_bounds` | for mobile robots | Free floor polygon (z = 0); the robot and bin stay inside it |
