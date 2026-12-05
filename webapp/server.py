@@ -133,7 +133,7 @@ def prepare(body: dict) -> dict:
     if not isinstance(sidecar, dict):
         raise ValueError("Expected the task sidecar.")
     if not any(role == "target" for role in sidecar.get("roles", {}).values()) and not sidecar.get("targets"):
-        raise ValueError("Mark at least one object as a target.")
+        raise ValueError("Pick at least one object for the robot to move.")
     folder = CAPTURES / name
     folder.mkdir(parents=True, exist_ok=True)
     scene_path, side_path = folder / "scene.usda", folder / "scene.ingest.json"
@@ -481,7 +481,7 @@ class Handler(SimpleHTTPRequestHandler):
                     raise ValueError("Provide one to six JPEG frames.")
                 key = api_key()
                 if not key:
-                    return self.reply(503, {"error": "Set OPENAI_API_KEY in the repository .env (or use the example scene)."})
+                    return self.reply(503, {"error": "Building a scene from video needs an OpenAI key in the .env file. Try the sample desk meanwhile."})
                 result = reconstruct(images, desk_reference(body.get("reference", {})), key)
             elif self.path == "/check":
                 result = check_scene(body)

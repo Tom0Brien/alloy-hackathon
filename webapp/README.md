@@ -3,7 +3,7 @@
 One page that runs the whole pipeline up to (not including) Alloy training:
 
 1. **Capture** — pick a walkaround video or a photo. Frames are sampled in the browser and reconstructed into a
-   tabletop scene by the capture tool's OpenAI vision step (`capture/overlay_server.py`). **Use the example scene**
+   tabletop scene by the capture tool's OpenAI vision step (`capture/overlay_server.py`). **Try a sample desk**
    skips this step and needs no key.
 2. **Layout** — the 3D editor from `capture/overlay`: drag objects or type X, Y and yaw. Every edit is
    re-checked for overlaps and support. **Download USD** exports through the shared `capture/usd_export.js`.
@@ -13,7 +13,7 @@ One page that runs the whole pipeline up to (not including) Alloy training:
    Everything is written to the capture's sidecar (`docs/scene-interface.md`).
 5. **Simulate** — `pipeline ingest` validates the scene, then `adaptive` designs layout variations (OpenAI, or
    offline). The control is the **initial** scenario and the most extreme variation is suggested as the
-   **adverse** one (you can pick others, or several). **Run on Antioch** pushes and evaluates each in turn with
+   **adverse** one (you can pick others, or several). **Run both tests** pushes and evaluates each in turn with
    `python -m pipeline all <spec>`.
 6. **Results** — review-camera video for each scenario side by side, verdicts per seed, a height-vs-time plot from
    `trajectory.json`, and downloads of every artifact: the telemetry recording (`.rrd`), the video, trajectories,

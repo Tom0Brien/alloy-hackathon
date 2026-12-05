@@ -62,7 +62,7 @@ class TaskView {
       this.image = this.ctx.createImageData(w, h); this.pixels = new Uint32Array(this.image.data.buffer);
       this.depth = new Float32Array(w * h); this.pick = new Int32Array(w * h);
     }
-    this.pixels.fill(0xfff4f2ee); this.depth.fill(-Infinity); this.pick.fill(0);
+    this.pixels.fill(0xffeef2f4); this.depth.fill(-Infinity); this.pick.fill(0);
     this.selected = selected;
     if (!this.scene) { this.ctx.putImageData(this.image, 0, 0); this.frame = null; return; }
     const s = this.scene, cx = s.desk_width_cm / 2, cy = s.desk_depth_cm / 2;
