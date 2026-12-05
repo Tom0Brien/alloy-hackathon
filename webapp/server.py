@@ -407,14 +407,43 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def send_file(self, path: Path, download: bool = False) -> None:
-        data = path.read_bytes()
-        self.send_response(200)
+        """Serve a file with HTTP range support: browsers need it to seek in a video."""
+        size = path.stat().st_size
+        first, last, code = 0, size - 1, 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", (self.headers.get("Range") or "").strip())
+        if match and (match.group(1) or match.group(2)) and size:
+            if match.group(1):
+                first = int(match.group(1))
+                last = min(int(match.group(2)), size - 1) if match.group(2) else size - 1
+            else:  # the last N bytes
+                first = max(0, size - int(match.group(2)))
+            if first > last:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.end_headers()
+                return
+            code = 206
+        self.send_response(code)
         self.send_header("Content-Type", mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(last - first + 1))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
         if download:
             self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            with path.open("rb") as handle:
+                handle.seek(first)
+                left = last - first + 1
+                while left > 0:
+                    chunk = handle.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # the browser stopped this request (normal while seeking)
 
     def safe_path(self, value: str) -> Path:
         path = (REPO / unquote(value)).resolve()
