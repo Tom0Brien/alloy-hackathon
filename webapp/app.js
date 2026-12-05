@@ -55,6 +55,7 @@ function go(step) {
   const showScene = !!S.scene && step >= 2 && step <= 5;
   $('view').hidden = $('viewTools').hidden = !showScene;
   $('results').hidden = step !== 6;
+  if (step !== 5 && S.preview) S.preview = null;
   if (step === 4) { view.top(); setMode(S.mode); }
   if (step === 6) renderResults();
   hint(); redraw();
@@ -201,6 +202,14 @@ function updateExtras() {
 }
 function redraw() {
   if (!S.scene) return;
+  const preview = S.step === 5 && S.preview;
+  $('previewBar').hidden = !preview;
+  if (preview) {
+    view.scene = preview.scene; view.meshes = preview.meshes; view.extras = preview.extras; view.margin = preview.margin;
+    view.draw();
+    return;
+  }
+  view.scene = S.scene; view.meshes = S.meshes;
   updateExtras();
   view.draw(new Set((S.step === 2 ? S.groups?.get(S.active) || [] : []).map(o => o.name)));
 }
@@ -282,11 +291,13 @@ $('view').onpointerdown = e => {
   if (!S.scene || drag) return;
   const [sx, sy] = pointer(e), part = view.hit(sx, sy);
   let kind = 'orbit';
-  if (S.step === 4 && S.mode === 'bin') { placeAt('bin', sx, sy); kind = 'bin'; }
+  if (e.button === 2 || e.shiftKey) kind = 'orbit';
+  else if (S.step === 4 && S.mode === 'bin') { placeAt('bin', sx, sy); kind = 'bin'; }
   else if (S.step === 4 && S.mode === 'robot') { placeAt('robot', sx, sy); kind = 'robot'; }
   else if (part?.draggable && S.step >= 3 && S.step <= 4) kind = part.draggable;
   else if (part?.kind === 'object' && S.step === 4) { toggleTarget(S.rootOf.get(part.name)); return; }
   else if (part?.kind === 'object' && S.step === 2) { choose(S.rootOf.get(part.name)); kind = 'object'; }
+  if (kind === 'orbit' && (e.button === 2 || e.shiftKey)) kind = 'pan';
   drag = {id: e.pointerId, x: e.clientX, y: e.clientY, kind};
   $('view').setPointerCapture(e.pointerId);
 };
@@ -295,6 +306,7 @@ $('view').onpointermove = e => {
   const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
   if (drag.kind === 'object') transform(...view.groundDelta(dx, dy), 0);
   else if (drag.kind === 'bin' || drag.kind === 'robot') placeAt(drag.kind, ...pointer(e));
+  else if (drag.kind === 'pan') { const [gx, gy] = view.groundDelta(dx, dy); view.pan[0] -= gx; view.pan[1] -= gy; redraw(); }
   else { view.azimuth -= dx * .01; view.elevation = Math.max(.22, Math.min(Math.PI / 2, view.elevation + dy * .01)); redraw(); }
 };
 $('view').onpointerup = $('view').onpointercancel = e => { if (drag?.id === e.pointerId) drag = null; };
@@ -306,7 +318,7 @@ $('view').addEventListener('wheel', e => {
 $('top').onclick = () => { view.top(); redraw(); };
 $('orbit').onclick = () => { view.home(); redraw(); };
 function hint() {
-  const text = {2: 'Drag an object to move it', 3: 'Drag the robot to move it',
+  const text = {2: 'Drag an object to move it', 3: 'Drag the robot to move it', 5: 'Drag to look around · right-drag to pan · scroll to zoom',
     4: {target: 'Click the objects the robot should move', bin: 'Click where the bin goes', robot: 'Click where the robot starts'}[S.mode]}[S.step] || '';
   $('hint').textContent = text;
   $('view').classList.toggle('placing', S.step === 4 && (S.mode === 'bin' || S.mode === 'robot'));
@@ -470,7 +482,11 @@ function plainChange(env, base) {
     const label = who === 'Other' ? 'An object' : who;
     if (c.field === 'xy' && Array.isArray(c.value)) {
       const from = kind === 'target' ? base?.cans?.[i]?.position : kind === 'clutter' ? center(base?.clutter?.[i]) : kind === 'obstacles' ? center(base?.obstacles?.[i]) : null;
-      return from ? `${label} moved ${fmt(Math.hypot(c.value[0] - from[0], c.value[1] - from[1]) * 100, 1)} cm` : `${label} moved`;
+      if (!from) return `${label} moved`;
+      const dx = (c.value[0] - from[0]) * 100, dy = (c.value[1] - from[1]) * 100, way = [];
+      if (Math.abs(dx) >= .5) way.push(`${fmt(Math.abs(dx), 1)} cm ${dx > 0 ? 'right' : 'left'}`);
+      if (Math.abs(dy) >= .5) way.push(`${fmt(Math.abs(dy), 1)} cm ${dy > 0 ? 'back' : 'forward'}`);
+      return way.length ? `${label} moved ${way.join(' and ')}` : `${label} nudged slightly`;
     }
     if (/yaw|angle|rot/.test(c.field)) return `${label} turned ${fmt(c.value, 0)}°`;
     if (/mass/.test(c.field)) return `${label} weighs ${Math.round(c.value * 1000)} g`;
@@ -483,7 +499,7 @@ const tricky = x => x >= .8 ? 'Hardest' : x >= .45 ? 'Harder' : 'Slightly harder
 $('prepare').onclick = async () => {
   if (!S.scene) return;
   const box = $('prepOut');
-  $('prepare').disabled = true; $('runBox').hidden = true;
+  $('prepare').disabled = true; $('runBox').hidden = true; S.preview = null; redraw();
   box.innerHTML = '<p class="status">Checking your setup and making harder versions. This can take up to a minute…</p>';
   try {
     const result = await post('/api/prepare', {name: $('sceneName').value || S.captureId, robot: S.robot, usda: exportUsd(),
@@ -504,30 +520,75 @@ async function renderPrepared() {
   if (!r.designer_ok) { box.innerHTML = `<div class="problem"><b>Couldn't make harder versions</b>Try again, or switch "Ideas from" to built-in rules under Advanced settings.</div>${tech}`; return; }
   const control = r.environments.find(e => e.control), base = await loadSpec(control?.spec);
   for (const env of r.environments) env.plain = plainChange(env, base);
-  const options = r.environments.filter(e => !e.control);
+  const versions = r.environments.filter(e => !e.control).sort((a, b) => b.extremeness - a.extremeness);
   const broken = r.environments.filter(e => e.build_error);
+  const row = (env, title, sub, checked) => `<label class="row${checked ? ' on' : ''}" data-env="${env.id}">
+      <input type="checkbox" name="pick" value="${env.id}" ${checked ? 'checked' : ''} ${env.build_error ? 'disabled' : ''}>
+      <span><b>${esc(title)}</b><small>${esc(env.build_error ? "Can't be built" : sub)}</small></span>
+      <button type="button" class="view" ${env.build_error ? 'disabled' : ''}>View in 3D</button></label>`;
   box.innerHTML = `${broken.length ? `<div class="problem"><b>${broken.length} version(s) can't be built</b>They're left out. ${esc(broken[0].build_error)}</div>` : ''}
-    <div class="pair"><figure><figcaption><b>Your layout</b><span>${esc(control?.plain || '')}</span></figcaption><svg id="mapInitial"></svg></figure>
-      <figure><figcaption><b>Harder version</b><span id="adverseText"></span></figcaption><svg id="mapAdverse"></svg></figure></div>
-    <details class="more"><summary>Choose a different harder version (${options.length} made)</summary><div class="versions">${options.map(env => `
-      <label><input type="radio" name="adverse" value="${env.id}" ${env.id === r.suggested.adverse ? 'checked' : ''} ${env.build_error ? 'disabled' : ''}>
-        <span>${esc(env.plain)}</span><small>${tricky(env.extremeness)}</small></label>`).join('')}</div></details>${tech}`;
-  box.querySelectorAll('input[name=adverse]').forEach(i => i.onchange = drawMaps);
+    <div class="pick">${control ? row(control, 'Your layout', 'Exactly as you set it up', !control.build_error) : ''}
+      <h3>Harder versions, hardest first</h3>
+      ${versions.map(env => row(env, env.plain, tricky(env.extremeness), env.id === r.suggested.adverse)).join('')}</div>${tech}`;
+  box.querySelectorAll('input[name=pick]').forEach(i => i.onchange = () => { i.closest('.row').classList.toggle('on', i.checked); updateRunButton(); });
+  box.querySelectorAll('.row .view').forEach(b => b.onclick = e => { e.preventDefault(); showPreview(b.closest('.row').dataset.env); });
   $('prepare').className = 'quiet'; $('prepare').textContent = 'Make new versions';
-  await drawMaps();
-  $('runBox').hidden = !control || !!control.build_error || !r.suggested.adverse;
-  if ($('runBox').hidden) box.insertAdjacentHTML('afterbegin', '<div class="problem"><b>Nothing to test</b>Your layout could not be built. See Technical details.</div>');
+  $('runBox').hidden = false;
+  updateRunButton();
 }
 function chosen() {
-  const r = S.prepared;
-  return {initial: r?.suggested.initial, adverse: document.querySelector('input[name=adverse]:checked')?.value || r?.suggested.adverse};
+  const picked = [...document.querySelectorAll('input[name=pick]:checked')].map(i => i.value);
+  const control = S.prepared?.environments.find(e => e.control)?.id;
+  return {initial: picked.includes(control) ? control : null, adverse: picked.filter(id => id !== control)};
+}
+function updateRunButton() {
+  const {initial, adverse} = chosen(), n = (initial ? 1 : 0) + adverse.length;
+  $('run').disabled = !n;
+  $('run').textContent = !n ? 'Pick something to test' : n === 1 ? (initial ? 'Test my layout' : 'Run 1 test') : `Run ${n} tests`;
 }
 const envById = id => S.prepared?.environments.find(e => e.id === id);
-async function drawMaps() {
-  const {initial, adverse} = chosen();
-  $('adverseText').textContent = envById(adverse)?.plain || '';
-  await miniMap($('mapInitial'), envById(initial)?.spec, null, 96);
-  await miniMap($('mapAdverse'), envById(adverse)?.spec, envById(initial)?.spec, 96);
+// Show a scenario's scene spec in the 3D view: exactly the shapes the simulator will get.
+async function showPreview(id) {
+  const env = envById(id), spec = await loadSpec(env?.spec);
+  if (!spec) return;
+  const control = S.prepared.environments.find(e => e.control), base = env.control ? null : await loadSpec(control?.spec);
+  S.preview = {...specScene(spec, base), title: env.control ? 'Your layout, as the simulator sees it' : 'Harder version: ' + env.plain, id};
+  $('previewText').textContent = S.preview.title;
+  document.querySelectorAll('.pick .row').forEach(r => r.classList.toggle('viewing', r.dataset.env === id));
+  redraw();
+}
+$('previewBack').onclick = () => { S.preview = null; document.querySelectorAll('.pick .row').forEach(r => r.classList.remove('viewing')); redraw(); };
+function specScene(spec, base) {
+  const [sx, sy] = spec.desk.size, H = spec.desk.height * 100, W = sx * 100, D = sy * 100;
+  const tx = x => (x + sx / 2) * 100, ty = y => (y + sy / 2) * 100, tz = z => z * 100 - H;
+  const extras = [], mobileSpec = !!spec.robot?.start;
+  extras.push(box('floor', 'floor', W / 2, D / 2, -H - 1, Math.max(W, D) + (mobileSpec ? 300 : 80), Math.max(W, D) + (mobileSpec ? 300 : 80), 2, COLORS.floor, {under: true, frame: false, pickable: false}));
+  for (const [x, y] of [[4, 4], [W - 4, 4], [4, D - 4], [W - 4, D - 4]]) extras.push(box('leg', 'leg', x, y, -(H + 3) / 2, 5, 5, H - 3, COLORS.leg, {under: true}));
+  for (const b of [...(spec.clutter || []), ...(spec.obstacles || [])]) {
+    const [x0, y0, z0] = b.min, [x1, y1, z1] = b.max;
+    extras.push(box(b.name, 'block', (tx(x0) + tx(x1)) / 2, (ty(y0) + ty(y1)) / 2, (tz(z0) + tz(z1)) / 2, (x1 - x0) * 100, (y1 - y0) * 100, (z1 - z0) * 100, COLORS.clutter));
+  }
+  const moved = (c, i) => base?.cans?.[i] && Math.hypot(c.position[0] - base.cans[i].position[0], c.position[1] - base.cans[i].position[1]) > .002;
+  spec.cans.forEach((c, i) => {
+    if (moved(c, i)) extras.push(cyl('was', 'ghost', tx(base.cans[i].position[0]), ty(base.cans[i].position[1]), .3, base.cans[i].radius * 100, .6, [240, 196, 176], {label: 'was here'}));
+    extras.push(cyl('can', 'target', tx(c.position[0]), ty(c.position[1]), c.height * 50, c.radius * 100, c.height * 100, COLORS.target));
+  });
+  const bin = spec.bin, floorBin = bin.surface === 'floor', [iw, id] = bin.inner_size.map(v => v * 100), wall = (bin.wall_height || .12) * 100, t = 1;
+  const bx = tx(bin.center[0]), by = ty(bin.center[1]), z0 = floorBin ? -H : 0;
+  extras.push(box('bin', 'bin', bx, by, z0 + .5, iw + 2 * t, id + 2 * t, 1, COLORS.bin, {label: 'Bin'}));
+  for (const [dx, dy, w, d] of [[-(iw + t) / 2, 0, t, id + 2 * t], [(iw + t) / 2, 0, t, id + 2 * t], [0, -(id + t) / 2, iw, t], [0, (id + t) / 2, iw, t]])
+    extras.push(box('bin-wall', 'bin', bx + dx, by + dy, z0 + wall / 2, w, d, wall, [96, 178, 128]));
+  if (spec.robot_mount) {
+    const [mx, my] = spec.robot_mount.position;
+    extras.push(box('pedestal', 'robot', tx(mx), ty(my), -H / 2, 25, 25, H, COLORS.robot));
+    extras.push(cyl('arm', 'robot', tx(mx), ty(my), 17, 7, 34, [92, 98, 112], {label: 'Robot'}));
+  } else if (spec.robot?.start) {
+    const [rx, ry, yaw] = spec.robot.start, deg = yaw * 180 / Math.PI;
+    const baseBox = spec.robot.type === 'ridgeback_franka' ? {...box('base', 'robot', tx(rx), ty(ry), -H + 15, 96, 79, 30, COLORS.robot), yaw: deg} : cyl('base', 'robot', tx(rx), ty(ry), -H + 15, 28, 30, COLORS.robot);
+    extras.push(baseBox, cyl('column', 'robot', tx(rx), ty(ry), -H + 30 + (H - 10) / 2, 8, H - 10, [92, 98, 112], {label: 'Robot'}));
+  }
+  extras.forEach(p => { if (p.kind !== 'floor') p.frame = p.kind === 'robot' || p.kind === 'bin' ? true : p.frame; p.pickable = false; });
+  return {scene: {desk_width_cm: W, desk_depth_cm: D, desktop_shape: 'box', objects: []}, meshes: [prism('box', W, D, 3)], extras, margin: 0};
 }
 // Top-down map of a scene spec (scene frame, metres): desk, other objects, targets, bin, robot.
 async function miniMap(svg, specPath, basePath, height = 120) {
@@ -555,14 +616,15 @@ async function miniMap(svg, specPath, basePath, height = 120) {
 }
 $('run').onclick = async () => {
   const {initial, adverse} = chosen();
-  if (!initial || !adverse) return;
-  const runs = [{env: initial, label: 'initial', title: 'Your layout'}, {env: adverse, label: 'adverse', title: 'Harder version: ' + envById(adverse).plain}];
+  if (!initial && !adverse.length) return;
+  const runs = [...(initial ? [{env: initial, label: 'initial', title: 'Your layout'}] : []),
+    ...adverse.map((env, i) => ({env, label: adverse.length > 1 ? 'adverse-' + (i + 1) : 'adverse', title: 'Harder version: ' + envById(env).plain}))];
   $('run').disabled = true;
   try {
     S.status = await post('/api/run', {name: S.prepared.name, batch_dir: S.prepared.batch_dir, runs,
       seeds: $('seeds').valueAsNumber || 1, jitter: ($('jitter').valueAsNumber || 0) / 1000});
     renderRunStatus(); startPolling(S.prepared.name);
-  } catch (e) { $('runStatus').innerHTML = `<div class="problem"><b>Couldn't start the test</b>${esc(e.message)}</div>`; $('run').disabled = false; }
+  } catch (e) { $('runStatus').innerHTML = `<div class="problem"><b>Couldn't start the test</b>${esc(e.message)}</div>`; updateRunButton(); }
 };
 function startPolling(name) {
   clearInterval(poll);
@@ -570,7 +632,7 @@ function startPolling(name) {
     try {
       S.status = await get('/api/status?name=' + encodeURIComponent(name));
       renderRunStatus();
-      if (!S.status.running) { clearInterval(poll); $('run').disabled = false; refreshSteps(); loadHistory(); go(6); }
+      if (!S.status.running) { clearInterval(poll); updateRunButton(); refreshSteps(); loadHistory(); go(6); }
     } catch (e) { /* keep polling through a restart */ }
   }, 4000);
 }
@@ -600,7 +662,7 @@ function renderRunStatus() {
   const st = S.status; if (!st) return;
   $('runStatus').innerHTML = st.envs.map(env => {
     const [text, share] = phase(env);
-    return `<div class="progress ${env.state}"><div class="top"><b>${esc(env.label === 'initial' ? 'Your layout' : 'Harder version')}</b><span>${env.started ? clock(env.elapsed_s) : ''}</span></div>
+    return `<div class="progress ${env.state}"><div class="top"><b>${esc(envTitle(env))}</b><span>${env.started ? clock(env.elapsed_s) : ''}</span></div>
       <div class="phase">${esc(text)}</div><div class="bar"><i style="width:${Math.round(share * 100)}%"></i></div>
       <details class="tech"><summary>Technical details</summary><pre class="log">${esc(env.log_tail)}</pre></details></div>`;
   }).join('');
@@ -608,11 +670,16 @@ function renderRunStatus() {
 }
 
 // ------------------------------------------------------------------ 6 results
+const envTitle = env => env.label === 'initial' ? 'Your layout' : 'Harder version' + (env.label.match(/-(\d+)$/) ? ' ' + env.label.split('-')[1] : '');
 const passed = env => env?.state === 'done' && (env.runs || []).length > 0 && env.runs.every(r => String(r.outcome).endsWith('passed'));
 function headline(st) {
   const initial = st.envs.find(e => e.label === 'initial'), harder = st.envs.filter(e => e.label !== 'initial');
   if (st.running) return ['Testing…', 'Each test takes a few minutes. This page updates by itself.'];
   if ([initial, ...harder].some(e => e && e.state !== 'done')) return ['A test didn\'t finish.', 'Open the test below to see what stopped it.'];
+  if (!harder.length) return passed(initial) ? ['The robot finished the task on your layout.', 'Make harder versions on the Test step to see how robust it is.']
+    : ['The robot couldn\'t finish the task on your layout yet.', 'Watch the run to see what went wrong, then try moving the bin closer or choosing a different robot.'];
+  if (!initial) return harder.every(passed) ? ['The robot handled every harder version you tested.', 'Each one finished the task.']
+    : [`${harder.filter(e => !passed(e)).length} of ${harder.length} harder versions tripped it up.`, 'Watch the failed runs to see where it goes wrong.'];
   const a = passed(initial), b = harder.every(passed);
   if (a && b) return ['The robot handled both layouts.', 'It finished the task on your layout and on the harder version.'];
   if (a) return ['It works on your layout, but not on the harder one.', 'Small changes like this can trip it up. Watch the harder run to see where it goes wrong.'];
@@ -648,7 +715,7 @@ function renderResults() {
     const ok = passed(env), verdict = env.state !== 'done' ? (env.state === 'running' || env.state === 'queued' ? ['wait', 'Running'] : ['fail', 'Didn\'t run'])
       : ok ? ['pass', 'Passed'] : ['fail', 'Failed'];
     const isInitial = env.label === 'initial';
-    card.innerHTML = `<div class="head"><div><h3>${isInitial ? 'Your layout' : 'Harder version'}</h3>
+    card.innerHTML = `<div class="head"><div><h3>${esc(envTitle(env))}</h3>
         <p class="what">${esc(isInitial ? 'Exactly as you set it up' : env.title.replace(/^Harder version:\s*/, ''))}</p>
         <p><span class="verdict ${verdict[0]}">${verdict[1]}</span></p></div><svg class="minimap"></svg></div>
       <div class="media"></div><ul class="facts">${facts(env).map(f => `<li>${esc(f)}</li>`).join('')}</ul><div class="actions dl"></div>

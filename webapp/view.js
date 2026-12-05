@@ -22,7 +22,7 @@ class TaskView {
     this.home();
     new ResizeObserver(() => this.draw()).observe(canvas);
   }
-  home() { this.azimuth = -0.42; this.elevation = 0.72; this.zoom = 1; }
+  home() { this.azimuth = -0.42; this.elevation = 0.72; this.zoom = 1; this.pan = [0, 0]; }
   top() { this.azimuth = 0; this.elevation = Math.PI / 2; }
   bind(scene, meshes) { this.scene = scene; this.meshes = meshes; this.home(); this.draw(); }
   basis() {
@@ -65,15 +65,16 @@ class TaskView {
     this.pixels.fill(0xffeef2f4); this.depth.fill(-Infinity); this.pick.fill(0);
     this.selected = selected;
     if (!this.scene) { this.ctx.putImageData(this.image, 0, 0); this.frame = null; return; }
-    const s = this.scene, cx = s.desk_width_cm / 2, cy = s.desk_depth_cm / 2;
+    const s = this.scene, cx = s.desk_width_cm / 2 + this.pan[0], cy = s.desk_depth_cm / 2 + this.pan[1];
     const {ca, sa, ce, se} = this.basis();
     const parts = this.parts();
     // Frame the desk plus a fixed margin, so placing a marker never rescales the view under the cursor.
-    let reach = Math.hypot(cx, cy) + (this.margin || 0), zmin = -3, zmax = 0;
+    const dcx = s.desk_width_cm / 2, dcy = s.desk_depth_cm / 2;  // framing ignores panning
+    let reach = Math.hypot(dcx, dcy) + (this.margin || 0), zmin = -3, zmax = 0;
     for (const p of parts) {
       if (p.frame === false) continue;
       const r = Math.hypot(p.width, p.depth) / 2;
-      reach = Math.max(reach, Math.hypot(p.x - cx, p.y - cy) + r);
+      reach = Math.max(reach, Math.hypot(p.x - dcx, p.y - dcy) + r);
       zmin = Math.min(zmin, p.z - p.height / 2); zmax = Math.max(zmax, p.z + p.height / 2);
     }
     const span = 2 * reach, zc = (zmin + zmax) / 2;

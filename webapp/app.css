@@ -106,6 +106,18 @@ details.more[open] summary { color: var(--ink); }
 .checks li.ok { background: var(--ok-soft); color: #1e6b41; }
 
 /* Test page */
+.previewbar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 12px; align-items: center; background: var(--ink); color: #fff; padding: 8px 8px 8px 16px; border-radius: 999px; font-size: 14px; max-width: calc(100% - 40px); }
+.previewbar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.previewbar button { padding: 5px 12px; font-size: 13px; flex: none; }
+.pick { display: grid; gap: 6px; margin-top: 14px; }
+.pick .row { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 8px 8px 8px 12px; border: 1.5px solid var(--line); border-radius: 12px; font-size: 14px; }
+.pick .row.on { border-color: var(--accent); background: var(--accent-soft); }
+.pick .row.viewing { box-shadow: 0 0 0 2px var(--ink) inset; }
+.pick input { width: auto; margin: 0; }
+.pick .row b { display: block; font-size: 14px; }
+.pick .row small { color: var(--muted); font-size: 12px; }
+.pick .row button { padding: 4px 12px; font-size: 13px; }
+.pick h3 { font-size: 13px; color: var(--muted); font-weight: 500; margin: 10px 0 0; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
 .pair figure { margin: 0; border: 1px solid var(--line); border-radius: 12px; padding: 10px; background: var(--wash); }
 .pair figcaption b { display: block; font-size: 14px; }

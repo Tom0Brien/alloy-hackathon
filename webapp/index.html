@@ -34,6 +34,7 @@
     </label>
     <div id="thumbs" class="thumbs"></div>
     <canvas id="view" hidden></canvas>
+    <div id="previewBar" class="previewbar" hidden><span id="previewText"></span><button id="previewBack" type="button">Back to my scene</button></div>
     <div id="viewTools" class="viewtools" hidden>
       <button id="orbit" type="button">3D</button><button id="top" type="button">From above</button>
       <span id="hint"></span>
@@ -115,11 +116,11 @@
     <!-- 5 Test -->
     <div class="pane" data-pane="5" hidden>
       <h2>Test it</h2>
-      <p class="lead">We'll check your setup, then make harder versions of your layout: things shifted, turned or crowded. The robot is tested on your layout and on the hardest version.</p>
+      <p class="lead">We'll check your setup, then make harder versions of your layout: things shifted, turned or crowded. Then choose what to test: your layout, any of the harder versions, or both.</p>
       <div class="actions"><button id="prepare" class="primary">Make test versions</button></div>
       <div id="prepOut"></div>
       <div id="runBox" hidden>
-        <div class="actions"><button id="run" class="primary">Run both tests</button></div>
+        <div class="actions"><button id="run" class="primary">Run tests</button></div>
         <div id="runStatus"></div>
       </div>
       <details class="more" id="advanced">
