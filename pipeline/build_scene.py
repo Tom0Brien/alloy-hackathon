@@ -136,10 +136,15 @@ def add_blocks(stage: Usd.Stage, spec: SceneSpec) -> None:
         if not blocks:
             continue
         UsdGeom.Scope.Define(stage, f"/Scene/{group}")
+        used: set[str] = set()
         for i, block in enumerate(blocks):
             center = tuple((a + b) / 2 for a, b in zip(block.min, block.max, strict=True))
             size = tuple(b - a for a, b in zip(block.min, block.max, strict=True))
-            box = _box(stage, f"/Scene/{group}/{_prim_name(block.name, i)}", center, size, color)
+            name = _prim_name(block.name, i)
+            while name in used:  # block names are object classes: two "other" or two "laptop" boxes must not clash
+                name = f"{name}_{i}"
+            used.add(name)
+            box = _box(stage, f"/Scene/{group}/{name}", center, size, color)
             box.GetPrim().SetCustomDataByKey(ROLE_KEY, role)
             box.GetPrim().SetCustomDataByKey("task:name", block.name)
 

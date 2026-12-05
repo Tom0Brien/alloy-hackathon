@@ -64,6 +64,21 @@ def test_scene_has_contract_roles_and_physics(tmp_path):
     assert goal.GetCustomDataByKey("task:goal_max")[2] == pytest.approx(0.45 + 0.008 + 0.12)
 
 
+def test_clutter_with_the_same_class_gets_distinct_prims(tmp_path):
+    # Ingest names clutter blocks by class, so two "other" objects arrive with the same name.
+    data = json.loads(Path(SPEC).read_text())
+    half_x, half_y = (s / 2 for s in data["desk"]["size"])
+    top = data["desk"]["height"]
+    data["clutter"] = [
+        {"name": "other", "min": [half_x - 0.12, half_y - 0.12, top], "max": [half_x - 0.04, half_y - 0.04, top + 0.05]},
+        {"name": "other", "min": [half_x - 0.24, half_y - 0.12, top], "max": [half_x - 0.16, half_y - 0.04, top + 0.05]},
+    ]
+    spec_path = tmp_path / "dup.json"
+    spec_path.write_text(json.dumps(data))
+    path, _ = write_scene(load_spec(spec_path), tmp_path)
+    assert len(roles(path)["clutter"]) == 2
+
+
 def test_desk_top_and_mount_heights(tmp_path):
     from pxr import UsdGeom
 
