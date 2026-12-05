@@ -1,0 +1,29 @@
+#usda 1.0
+(
+    defaultPrim = "Workspace"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+def Xform "Workspace"
+{
+    def Cube "Desktop" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double size = 1
+        double3 xformOp:translate = (0.4, 0.6, -0.015)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.8, 1.2, 0.03)
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_1_probe" (prepend apiSchemas = ["PhysicsCollisionAPI"])
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        double3 xformOp:translate = (0.2, 0.35, 0.06)
+        double xformOp:rotateZ = 15
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.05, 0.05, 0.12)
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+}

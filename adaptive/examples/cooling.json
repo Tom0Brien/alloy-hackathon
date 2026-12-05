@@ -1,0 +1,13 @@
+{
+  "task": "Maintain a sensor enclosure below its shutdown temperature during processing bursts.",
+  "context": {"source": "synthetic engineering fixture", "units": {"heat_w": "W", "flow_l_s": "L/s"}},
+  "entities": {
+    "processor": {"role": "heat source", "properties": {"heat_w": 18}},
+    "blower": {"role": "air supply", "properties": {"flow_l_s": 4}}
+  },
+  "relationships": [["blower", "cools", "processor"]],
+  "capabilities": {
+    "processor.load": {"entity": "processor", "op": "scale_property", "property": "heat_w", "range": [0.7, 1.4]},
+    "blower.flow": {"entity": "blower", "op": "scale_property", "property": "flow_l_s", "range": [0.6, 1.2]}
+  }
+}

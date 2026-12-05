@@ -51,3 +51,19 @@ def test_generator_and_preflight_offline(tmp_path):
     )
     assert preflight.returncode == 0, preflight.stderr
     assert "Verified 8 standalone USDs" in preflight.stdout
+
+
+def test_generator_calibration_on_real_capture():
+    """Junpeng's calibration test (adaptive/tests/test_final_capture.py) on the in-repo capture.
+
+    It imports its own temporary pipeline checkout, which the generator refuses to mix with the one this
+    test session has already imported, so it runs in a separate process.
+    """
+    import os
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "adaptive/tests/test_final_capture.py", "-p", "no:cacheprovider"],
+        env={**os.environ, "FINAL_CAPTURE_USD": str(CAPTURE.resolve())}, capture_output=True, text=True, check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "2 passed" in run.stdout and "skipped" not in run.stdout
