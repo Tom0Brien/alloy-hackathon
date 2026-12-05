@@ -2,10 +2,11 @@
 
 import argparse
 import json
+from time import perf_counter
 from pathlib import Path
 
 from adaptive.adapters.feedback import join_team_results, normalise_feedback
-from adaptive.adapters.scene import SceneAdapter, export_batch, team_reader, team_usda_writer
+from adaptive.adapters.scene import SceneAdapter, export_batch, team_reader, team_usda_writer, ingest_adapter
 from adaptive.adapters.usda import CaptureAdapter
 from adaptive.adapters.capture import DetectionAdapter
 from adaptive.core import discover, generate_batch
@@ -23,16 +24,27 @@ def main():
     parser.add_argument("out", help="new output directory")
     parser.add_argument("--team-spec", help="trusted path to the current pipeline/spec.py")
     parser.add_argument("--also-usda", action="store_true", help="also run the team's local SceneSpec USD builder")
+    parser.add_argument("--sidecar", help="team reconstruction ingest metadata for USD input")
     parser.add_argument("--task")
     parser.add_argument("--policy-version", help="identifier of the fixed evaluator policy")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--count", type=int, default=100)
-    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--max-factors", type=int, help="cap simultaneous hypotheses for a small pilot")
+    designer = parser.add_mutually_exclusive_group()
+    designer.add_argument("--offline", action="store_true")
+    designer.add_argument("--require-openai", action="store_true", help="fail if live structured discovery is unavailable")
+    designer.add_argument("--reuse-design", help="sample the frozen initial manifest's recipes for a comparison")
     parser.add_argument("--previous", help="previous batch.json")
-    parser.add_argument("--feedback", help="JSON list of canonical results or annotated team summaries")
+    parser.add_argument("--feedback", nargs="+", help="one or more canonical result files or pipeline summaries")
     args = parser.parse_args()
-    if Path(args.scene).suffix.lower() == ".usda":
-        adapter = CaptureAdapter(Path(args.scene), args.task)
+    if Path(args.scene).suffix.lower() in {".usda", ".usd", ".usdc", ".usdz"}:
+        if args.team_spec:
+            adapter = ingest_adapter(args.scene, args.sidecar, args.team_spec, args.task)
+            args.also_usda = True
+        else:
+            if args.sidecar:
+                parser.error("--sidecar requires --team-spec for reconstruction ingest")
+            adapter = CaptureAdapter(Path(args.scene), args.task)
     else:
         raw = read(args.scene)
         if "objects" in raw and "desk_width_cm" in raw:
@@ -49,7 +61,7 @@ def main():
         if batch["scene_key"] != adapter.scene.key:
             parser.error("previous batch used a different baseline or task")
         previous = batch["recipes"]
-        feedback = join_team_results(batch, normalise_feedback(read(args.feedback)))
+        feedback = join_team_results(batch, normalise_feedback([read(path) for path in args.feedback]))
         ids = {e["environment_id"] for e in batch["environments"]}
         scope = [r for r in feedback if r["environment_id"] in ids or r["cohort"] == "representative_held_out"]
         versions = {p for p in [policy, batch.get("policy_version"), *(r["policy_version"] for r in scope)] if p}
@@ -58,17 +70,35 @@ def main():
             parser.error("fixed policy or controller mode changed across the evaluation")
         policy, controller_mode = next(iter(versions), None), next(iter(modes), None)
         matched = sum(row["environment_id"] in ids for row in feedback)
-        if not matched:
-            parser.error("no feedback IDs matched the previous batch")
-        audit = dict(received=len(feedback), matched=matched, source_file=Path(args.feedback).name,
+        if not matched or len(scope) != len(feedback):
+            parser.error("unmatched feedback: supply the correct manifest, asset version or explicit environment ID")
+        audit = dict(received=len(feedback), matched=matched, source_files=[Path(p).name for p in args.feedback],
                      sources=sorted({r["source"] for r in scope}))
         findings = discover(batch, feedback)
         report = summarise(batch, feedback)
-    recipes, design = propose_variations(adapter.scene, findings, previous, offline=args.offline)
+    if args.reuse_design:
+        frozen = read(args.reuse_design)
+        if args.previous or frozen["scene_key"] != adapter.scene.key or frozen.get("findings"):
+            parser.error("comparison requires an initial design for the same scene")
+        if policy and frozen.get("policy_version") != policy:
+            parser.error("comparison policy differs from initial design")
+        policy = frozen.get("policy_version")
+        recipes = frozen["recipes"]
+        design = dict(source="frozen initial randomisation", original=frozen["designer"])
+    else:
+        recipes, design = propose_variations(adapter.scene, findings, previous, offline=args.offline,
+                                             require_openai=args.require_openai, max_factors=args.max_factors)
+    start = perf_counter()
     batch = generate_batch(adapter.scene, recipes, args.seed, args.count, adapter.validate)
+    seconds = perf_counter() - start
+    batch["generation"] = dict(valid=args.count, geometry_rejected=sum(batch["rejections"].values()),
+                               valid_fraction=args.count / (args.count + sum(batch["rejections"].values())),
+                               environments_per_second=args.count / seconds, seconds=seconds)
     batch.update(designer=design, findings=findings, feedback=audit, previous_condition_report=report,
                  policy_version=policy, controller_mode=controller_mode, task=adapter.scene.task,
                  capabilities=adapter.scene.capabilities, unsupported=adapter.unsupported)
+    if hasattr(adapter, "capture_report"):
+        batch["capture"] = adapter.capture_report
     if args.also_usda and not (args.team_spec and adapter.team):
         parser.error("--also-usda requires SceneSpec input and --team-spec")
     writer = team_usda_writer(args.team_spec, adapter) if args.also_usda else None

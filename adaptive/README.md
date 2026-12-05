@@ -26,11 +26,13 @@ With `OPENAI_API_KEY` set, omit `--offline` to invoke the OpenAI API once before
 
 ## Teammate handoff
 
+For the current reconstruction-to-Antioch experiment, see the [eight-layout pilot commands](PILOT.md). They cover strict live OpenAI discovery, local preflight, owner dispatch, result intake and the equal-budget comparison.
+
 | Source | Input and output |
 | --- | --- |
 | Pipeline SceneSpec JSON | Pass `--team-spec /path/to/current/pipeline/spec.py` from the trusted pipeline checkout. The adapter calls its current loader for baseline defaults and validates every realised scene. It preserves the pedestal or mobile configuration, bin surface and unrelated JSON fields. Target XY offsets use the simulator's existing ±5 cm jitter envelope. A target can opt into mass changes by supplying an explicit `editable_mass_scale` multiplier range around one. |
 | Pipeline USDA | Add `--also-usda` to build the JSON variations locally with the teammate's current USD builder. The manifest records the asset name and content version for matching returned summaries. This path and the capture path require the optional `usd-core` bindings. |
-| Captured workspace USDA | Pass the capture team's `examples/workspace.usda` and a `--task`. The adapter reads the self-contained, metre/Z-up desktop and laptop geometry. It translates both laptop prims together inside the measured desktop bounds, preserves the hinge and emits standalone USDA. The capture has no robot mount, manipulation target or goal. The downstream team supplies those and frame alignment for a robot rollout. Unsupported layouts require an adapter update. |
+| Captured workspace USD | For simulation, pass `--team-spec` and the capture, with its adjacent ingest sidecar or an explicit `--sidecar`. The team's loader registers the floor, adds task entities and returns a validated spec and flattened stage. The generator preserves captured geometry, changes the identified targets and exports the JSON plus the bound USDA. A capture alone uses the geometry-only adapter, which can translate captured assemblies. |
 | Detector JSON or USDA | Pass the detector's centimetre-based `objects` response or its `detected-workspace.usda` export. The adapter preserves box/cylinder dimensions, tilt, yaw, height and relative part positions. It moves the arrangement as a group within conservative footprint bounds because the detector can split one item into several unnamed components. Inferred dimensions retain their status as estimates. A synthetic cylinder in the integration tests exercises the original capture exporter. |
 | Other JSON scenes | See `examples/inspection.json`. Entity IDs, roles, XY positions, full footprint sizes, support links, numeric properties, task, relationships and context are optional. Each editable factor declares its entity, operation, axis or property and allowed range. Placement validation uses axis-aligned rectangles on a shared support. Missing occupancy measurements block translation. Unknown metadata survives projection. |
 
@@ -40,7 +42,7 @@ For example, with the pipeline checkout alongside this repository:
 python -m adaptive ../pipeline-checkout/specs/mobile_desk.json mobile-eval --team-spec ../pipeline-checkout/pipeline/spec.py --also-usda --task "Clear all targets into the floor bin" --policy-version controller-v1
 ```
 
-Use the exported JSON with the team's usual pipeline or load the matching generated USDA. Keep the downstream policy, drop pattern and other controller settings fixed. Set simulator-side XY jitter to zero so the tested poses match the manifest. The module only writes local files.
+Use the exported JSON with the team's ordinary spec pipeline. For capture trials use the generated USDA to preserve the fitted geometry. Keep the downstream policy, drop pattern and other controller settings fixed. Set simulator-side XY jitter to zero so the tested poses match the manifest.
 
 ## Feedback and interpretation
 
@@ -50,7 +52,7 @@ Supply a JSON list of trial records or pipeline summary objects. A canonical rec
 {"environment_id":"env-...","policy_version":"controller-v1","status":"completed","success":false,"feasibility":"unknown","reasons":["dropped"],"metrics":{}}
 ```
 
-A pipeline summary can carry `environment_id` at the top level or on each run. When the manifest contains USD versions, a unique asset name/version pair also resolves the environment. Repeated controls can share a version and need an explicit environment ID. Unmatched results are counted in the intake totals and excluded from discovery. Errors, incomplete verdicts and simulator-side jitter leave success unknown. Downstream feasibility is optional. An explicit infeasible environment is counted separately, and a failure with unknown feasibility retains unknown attribution.
+A pipeline summary can carry `environment_id` at the top level or on each run. New USD exports bind a unique asset name and byte version to every trial, including repeated controls. Unmatched stress records and duplicate simulation run IDs stop feedback intake. Errors, incomplete verdicts and simulator-side jitter leave success unknown. Downstream feasibility labels require a corresponding evidence reference. An explicit infeasible environment is counted separately, and a failure with unknown feasibility retains unknown attribution.
 
 The default cohort is `adaptive_stress`. Independently sampled, reserved trials can supply `cohort: "representative_held_out"` and a `condition` label. Their attempt-level success rates appear separately and never influence recipes. The caller establishes their sampling provenance. Baseline controls remain part of the stress batch. With no held-out records the corresponding report is empty. Known policy or controller changes are rejected; absent versions limit verification.
 

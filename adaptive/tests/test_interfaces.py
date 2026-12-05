@@ -34,6 +34,36 @@ def generate(*args):
 
 
 class InterfaceTest(unittest.TestCase):
+    @unittest.skipUnless(USD, "optional OpenUSD bindings required")
+    def test_reconstructed_capture_to_followup(self):
+        from pxr import Usd
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in files(PIPELINE, "pipeline") + files(PIPELINE, "captures/workspace_proto"):
+                extract(PIPELINE, name, root)
+            capture = root/"captures/workspace_proto/workspace.usda"
+            options = ["--team-spec", root/"pipeline/spec.py", "--offline", "--count", 8,
+                       "--max-factors", 1, "--policy-version", "integration-fixture"]
+            generate(capture, root/"one", *options)
+            batch = json.loads((root/"one/batch.json").read_text())
+            self.assertEqual(len({r["scene_asset"] for r in batch["environments"]}), 8)
+            summaries = []
+            for row in batch["environments"]:
+                stage = Usd.Stage.Open(str(root/"one"/(row["environment_id"]+".usda")))
+                self.assertTrue(stage.GetPrimAtPath("/Scene/Capture/LaptopScreen"))
+                self.assertEqual(len([p for p in stage.Traverse() if p.GetCustomDataByKey("task:role") == "target"]), 3)
+                summaries.append(dict(scene_asset=row["scene_asset"], scene_version=row["scene_version"],
+                                      source="integration fixture", policy_version="integration-fixture",
+                                      runs=[dict(outcome="failed", results=dict(cans_total=3,cans_cleared=3,
+                                                clutter_contacts={"screen":1}, xy_jitter_m=0.0))]))
+            fixture = root/"synthetic-summaries.json"
+            fixture.write_text(json.dumps(summaries))
+            generate(capture, root/"two", *options, "--previous", root/"one/batch.json", "--feedback", fixture)
+            second = json.loads((root/"two/batch.json").read_text())
+            self.assertEqual(second["feedback"]["matched"], 8)
+            self.assertTrue(second["findings"])
+            self.assertNotEqual(second["recipes"], batch["recipes"])
+
     def test_round_desktop_keeps_pedestal_fixed(self):
         from adaptive.adapters.capture import DetectionAdapter
 
