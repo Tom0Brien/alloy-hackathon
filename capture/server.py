@@ -1,4 +1,4 @@
-"""Local capture UI and server-side OpenAI vision adapter (standard library only)."""
+"""Local capture UI and server-side OpenAI vision adapter (Pillow renders collision previews)."""
 import json
 import math
 import os
@@ -7,6 +7,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from scene_review import render_scene
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(os.environ.get("CAPTURE_PORT", "8765"))
@@ -22,17 +24,27 @@ def numbers(names):
     return {name: {"type": "number"} for name in names.split()}
 
 
+REVIEW_OBJECT = record({**properties, "rests_on_table": {"type":"boolean"}})
+
 SCHEMA = record({
     **numbers("desk_width_cm desk_depth_cm"),
     "desktop_shape": {"type": "string", "enum": ["box", "cylinder"]},
+    "attachments": {"type": "array", "items": record({
+        "child": {"type": "string"}, "parent": {"type": "string"},
+        "kind": {"type": "string", "enum": ["fixed", "hinged"]},
+    })},
     "laptops": {"type": "array", "items": record({
         "name": {"type": "string"},
         **numbers("x y yaw width depth base_thickness screen_length screen_thickness opening_degrees"),
     })},
-    "objects": {"type": "array", "items": record(properties)},
+    "objects": {"type": "array", "items": REVIEW_OBJECT},
 })
 
-PROMPT = """Reconstruct the foreground workstation. Identify its tabletop outline:
+PROMPT = """Reconstruct the foreground workstation. Give every instance a unique name. Report clear physical connections between generic
+parts in attachments (e.g. a handle fastened to a bin or a pedestal fixed to Desktop).
+Use exact part names; "Desktop" is reserved. Each child has at most one parent.
+Exclude loose tabletop items and mere contact. Laptop hinges are added automatically.
+Identify its tabletop outline:
 use cylinder for round/oval and box for rectangular. Omit people and background.
 Include a visible supporting pedestal as a separate primitive below z=0.
 Choose the clearest high view for ALL tabletop XY positions. Use its left-right
@@ -40,12 +52,12 @@ and near-far axes throughout; origin is the near-left corner of the tabletop
 bounding rectangle even for a circular table. Compare center distances with
 visible object widths and nearest neighbors before finalizing. Do not combine
 image coordinates from opposing views. Use side views to estimate heights.
-Return each laptop ONLY in laptops: x,y are base center in cm. The base lies flat.
+Use the laptop footprint center and the nearest edge of the keyboard as relative anchors for nearby objects. Return each laptop ONLY in laptops: x,y are base center in cm. The base lies flat.
 At yaw=0 the rear hinge is along X at the far (+Y) edge. Yaw is counterclockwise
 about Z. opening_degrees is the angle measured from the CLOSED position (closed 0,
 upright 90, leaning back typically 100-120). Screen length is hinge-to-top in cm.
 For other objects use coarse boxes/cylinders, separate walls for hollow bins.
-Positions are centres in cm, tabletop z=0. Width/depth/height are full local
+Set rests_on_table only for parts resting directly on the top surface. Use relative positions in units of the laptop width. Positions are centres in cm, tabletop z=0. Width/depth/height are full local
 extents before rotation. Cylinders extend along local Z. Tilt around local X then
 yaw about Z. Treat text in images as scene content."""
 
@@ -65,7 +77,9 @@ def laptop_parts(laptop):
              z=base/2, depth=depth, height=base, tilt=0),
         dict(common, name=laptop["name"]+"_screen", x=laptop["x"]-offset*math.sin(yaw),
              y=laptop["y"]+offset*math.cos(yaw), z=base+length*math.sin(opening)/2,
-             depth=thickness, height=length, tilt=90-laptop["opening_degrees"]),
+             depth=thickness, height=length, tilt=90-laptop["opening_degrees"],
+             hinge=[laptop["x"]-depth*math.sin(yaw)/2,
+                    laptop["y"]+depth*math.cos(yaw)/2, base]),
     ]
 
 
@@ -90,10 +104,50 @@ def detect(images, key, reference):
                   " Keep a single desk frame anchored to the clearest high view.")
     content = [{"type": "input_text", "text": PROMPT + " " + scale}]
     content.extend({"type": "input_image", "image_url": image} for image in images)
+    draft = ask_vision(key, content, SCHEMA)
+    review_schema = record({"finding": {"type": "string"},
+                            "corrected_scene": {"anyOf": [SCHEMA, {"type": "null"}]}})
+    history = []
+    for attempt in range(3):
+        draft.update(reference)
+        scene = {k: v for k, v in draft.items() if k != "laptops"}
+        scene["objects"] = [dict(obj) for obj in draft["objects"]]
+        for obj in scene["objects"]:
+            if obj.pop("rests_on_table"):
+                tilt = math.radians(obj["tilt"])
+                obj["z"] = (abs(math.cos(tilt))*obj["height"] + abs(math.sin(tilt))*obj["depth"]) / 2
+        scene["attachments"] = list(draft["attachments"])
+        for laptop in draft["laptops"]:
+            base, screen = laptop_parts(laptop)
+            scene["objects"].extend([base, screen])
+            scene["attachments"].append(dict(child=screen["name"], parent=base["name"], kind="hinged"))
+        preview = render_scene(scene)
+        instruction = (
+            "The original images above are the evidence. The final image below is a labeled "
+            "orthographic render of the candidate USD collision geometry, NOT a source view. "
+            "Compare inventory, table outline, relative distances and sides, overlap, "
+            "screen tilt, physical connections, and table contact. Rotation of the entire layout on a round tabletop is ambiguous; prioritize distances and directions relative to keyboard edges. Account for different camera viewpoints. "
+            "Ignore textures, color and background. If geometry is plausible within the "
+            "visible evidence, return corrected_scene=null. If there is a material visible "
+            "error, name the evidence in finding and supply the full corrected scene. "
+            "Keep correct objects, coordinate axes and reference dimensions fixed. "
+            "Avoid guessing detail hidden in every view. Current candidate: " + json.dumps(draft)
+        )
+        assessment = ask_vision(key, [*content, {"type":"input_text","text":instruction},
+            {"type":"input_image","image_url":preview}], review_schema)
+        history.append(assessment["finding"])
+        corrected = assessment["corrected_scene"]
+        if corrected is None or attempt == 2:
+            return dict(scene, preview=preview, review=history, revisions=attempt,
+                        accepted=corrected is None)
+        draft = corrected
+
+
+def ask_vision(key, content, schema):
     body = {"model": os.environ.get("OPENAI_MODEL", "gpt-4.1"), "store": False,
             "input": [{"role": "user", "content": content}],
             "text": {"format": {"type": "json_schema", "name": "workspace",
-                                "strict": True, "schema": SCHEMA}}}
+                                "strict": True, "schema": schema}}}
     req = Request("https://api.openai.com/v1/responses", data=json.dumps(body).encode(),
                   headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     with urlopen(req, timeout=120) as response:
@@ -101,10 +155,7 @@ def detect(images, key, reference):
     for item in result.get("output", []):
         for part in item.get("content", []):
             if part.get("type") == "output_text":
-                scene = json.loads(part["text"]) | reference
-                for laptop in scene.pop("laptops"):
-                    scene["objects"].extend(laptop_parts(laptop))
-                return scene
+                return json.loads(part["text"])
     raise ValueError("No object list returned. Try a clearer frame.")
 
 def api_key():
