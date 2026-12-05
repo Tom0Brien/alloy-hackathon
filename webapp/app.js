@@ -1,4 +1,4 @@
-// Nines web app: scan -> adjust -> robot -> task -> test (your layout + a harder version) -> results.
+// Replica web app: scan -> adjust -> robot -> task -> test (your layout + a harder version) -> results.
 // Scene editing follows Nick's capture/overlay/editor.js; the USD comes from the shared capture/usd_export.js.
 'use strict';
 const $ = id => document.getElementById(id);
