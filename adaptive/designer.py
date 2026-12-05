@@ -31,10 +31,13 @@ def openai_plan(payload):
     schema = {"type": "object", "additionalProperties": False, "required": ["recipes"],
               "properties": {"recipes": {"type": "array", "items": recipe}}}
     if "experiment" in payload:
+        features = {"parameter", *payload.get("additional_measurements", [])}
         if payload["experiment"].get("operation_scope") == "enrichment":
             recipe["properties"]["factor"]["enum"] = sorted(payload["experiment"]["eligible_factors"])
+        else:
+            features.update(payload["baseline_features"])
         recipe["required"].append("hypothesis_feature")
-        recipe["properties"]["hypothesis_feature"] = {"type": "string", "enum": sorted(set(payload["baseline_features"]) | {"parameter"} | set(payload.get("additional_measurements", [])))}
+        recipe["properties"]["hypothesis_feature"] = {"type": "string", "enum": sorted(features)}
         schema["required"].append("experiment_suggestion")
         schema["properties"]["experiment_suggestion"] = {
             "type": "object", "additionalProperties": False,
@@ -68,7 +71,8 @@ def openai_plan(payload):
                  "physical measurements. For add_obstacle, choose an approved primitive, count and reference "
                  "through its factor ID. Its range is horizontal centre distance in metres. Explain why a "
                  "non-target at this reference tests a meaningful hypothesis. For insertion use hypothesis_feature "
-                 "enrichment/reference_gap_m or parameter. Task-relative placement is a "
+                 "enrichment/reference_gap_m (horizontal footprint gap) or parameter (centre distance). "
+                 "Insertion leaves all existing pairs fixed. Added clutter is a protected non-target. Task-relative placement is a "
                  "geometric proxy. Only a verified observation can support a trajectory-conditioned claim."},
                 {"role": "user", "content": json.dumps(payload, allow_nan=False)},
             ],
@@ -101,6 +105,7 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
         raise ValueError("no supported modifications")
     source = "deterministic testing fallback"
     receipt = {}
+    rejected = []
     reason = "offline requested" if offline else "OPENAI_API_KEY unavailable"
     recipes = previous or defaults
     if not offline and os.environ.get("OPENAI_API_KEY"):
@@ -115,7 +120,7 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
             response = request(payload)
             suggestions, receipt = response if isinstance(response, tuple) else (response, {})
             selected = {}
-            for item in suggestions:
+            for rank, item in enumerate(suggestions, start=1):
                 recipe = {k: item[k] for k in ("factor", "range", "rationale")}
                 check_recipe(scene, recipe)
                 if experiment and experiment.get("operation_scope") == "enrichment" and recipe["factor"] not in experiment["eligible_factors"]:
@@ -125,7 +130,9 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
                     inserting = scene.capabilities[recipe["factor"]]["op"] == "add_obstacle"
                     is_insertion_gap = inserting and feature == "enrichment/reference_gap_m"
                     if inserting and feature != "parameter" and not is_insertion_gap:
-                        raise ValueError("insertion leaves the proposed baseline-only measurement unchanged")
+                        rejected.append(dict(rank=rank, factor=recipe["factor"], hypothesis_feature=feature,
+                                             reason="Insertion cannot change this existing measurement."))
+                        continue
                     if feature != "parameter" and feature not in payload["baseline_features"] and not is_insertion_gap:
                         raise ValueError("unavailable hypothesis measurement")
                     recipe["hypothesis_feature"] = feature
@@ -133,7 +140,7 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
                     raise ValueError("duplicate factor")
                 selected[recipe["factor"]] = recipe
             if not selected:
-                raise ValueError("empty model proposal")
+                raise ValueError("no valid model proposal")
             # Keep empirically supported factors available even if the model omits one.
             for recipe in recipes:
                 finding = None if experiment is not None else findings.get(recipe["factor"])
@@ -146,7 +153,8 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             reason = f"model unavailable or invalid response ({type(exc).__name__}, {getattr(exc, 'code', '')})"
     if require_openai and source != "OpenAI":
-        raise ValueError(f"OpenAI design required: {reason}")
+        detail = f"; rejected {len(rejected)} insertion proposal(s) with unchanged measurements" if rejected else ""
+        raise ValueError(f"OpenAI design required: {reason}{detail}")
     if max_factors is not None:
         if max_factors < 1:
             raise ValueError("maximum factors must be positive")
@@ -158,4 +166,5 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
         recipe.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property", "pair", "gains"}})
     return recipes, dict(source=source, reason=reason,
                          model=os.environ.get("OPENAI_MODEL", "gpt-5-mini") if source == "OpenAI" else None,
-                         receipt=receipt, **({"input": payload} if source == "OpenAI" else {}))
+                         receipt=receipt, **({"input": payload} if source == "OpenAI" else {}),
+                         **({"rejected_proposals": rejected} if rejected else {}))

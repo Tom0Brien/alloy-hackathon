@@ -78,6 +78,8 @@ class PlacementTest(unittest.TestCase):
             schema = body["response_format"]["json_schema"]["schema"]
             options = schema["properties"]["recipes"]["items"]["properties"]["factor"]["enum"]
             self.assertEqual(options, sorted(plan["eligible_factors"]))
+            self.assertEqual(schema["properties"]["recipes"]["items"]["properties"]["hypothesis_feature"]["enum"],
+                             ["enrichment/reference_gap_m", "parameter"])
             self.assertIn("enrichment/reference_gap_m", payload["additional_measurements"])
             self.assertEqual(payload["capabilities"][self.factor]["count"], 2)
             reply = dict(recipes=[dict(factor=self.factor, range=[0.55,0.95],
@@ -91,6 +93,21 @@ class PlacementTest(unittest.TestCase):
         recipe, = allocate(self.scene,plan,proposals,ledger)
         self.assertEqual((recipe["entity"],recipe["count"],recipe["range"]),("beacon",2,[0.55,0.95]))
         self.assertEqual(designer["input"]["experiment"]["purpose"],"explore")
+
+    def test_ranked_insertion_rejects_unchanged_features_individually(self):
+        ledger = empty_ledger(self.scene.key, self.scene.task, "fixture")
+        plan = recommend(self.scene, ledger, 3)
+        enrichment_scope(self.scene, plan, ledger)
+        base = dict(factor=self.factor, range=[0.55, 0.95], rationale="Probe local access.")
+        invalid = dict(base, hypothesis_feature="distance/beacon/cabinet")
+        valid = dict(base, hypothesis_feature="enrichment/reference_gap_m")
+        with patch.dict(os.environ, OPENAI_API_KEY="test-only"):
+            recipes, design = propose_variations(self.scene, experiment=plan, require_openai=True,
+                                                 request=lambda _: [invalid, valid])
+            self.assertEqual([r["hypothesis_feature"] for r in recipes], ["enrichment/reference_gap_m"])
+            self.assertEqual(design["rejected_proposals"][0]["rank"], 1)
+            with self.assertRaisesRegex(ValueError, "rejected 1 insertion"):
+                propose_variations(self.scene, experiment=plan, require_openai=True, request=lambda _: [invalid])
 
     def test_uniform_failure_requests_nominal_diagnosis(self):
         ledger = empty_ledger(self.scene.key,self.scene.task,"fixture")
