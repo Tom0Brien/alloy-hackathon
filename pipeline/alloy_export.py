@@ -68,7 +68,16 @@ SCHEMAS: dict[str, dict] = {
             "base_to_can_m": {"type": ["number", "null"]},
         },
     },
-    "desk_eval.RunResult": {"type": "object", "description": "The Antioch run's full result record"},
+    "desk_eval.RunResult": {
+        "type": "object",
+        "description": "Run totals and the full Antioch result as JSON",
+        "properties": {
+            "cans_cleared": {"type": "integer"},
+            "cans_total": {"type": "integer"},
+            "sim_seconds": {"type": "number"},
+            "result_json": {"type": "string"},
+        },
+    },
     "diagnostic_msgs/msg/DiagnosticArray": {
         "type": "object",
         "description": "ROS 2 diagnostic_msgs/DiagnosticArray as JSON: controller phase, can and check status",
@@ -348,7 +357,9 @@ def _queryable_result(results: dict) -> dict:
                       "detail": str(c.get("detail"))[:300]} for c in results.get("checks", [])]
     out["clutter_contacts"] = [{"pair": pair, "t": c.get("t"), "while_can": c.get("while_can"), "phase": c.get("phase")}
                                for pair, c in (results.get("clutter_contacts") or {}).items()]
-    return _drop_empty(out)
+    record = _drop_empty(out)
+    record["result_json"] = json.dumps(results, separators=(",", ":"))
+    return record
 
 
 # --------------------------------------------------------------------------------------------- diagnostics
