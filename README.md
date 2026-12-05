@@ -175,6 +175,18 @@ Open `capture/index.html` in a desktop browser. Select a photo or select a frame
 
 The prototype fits rectangular geometry using a planar perspective transform. Use the laptop footprint at desk level when marking its corners. The base thickness (18 mm), screen thickness (7 mm) and tabletop thickness (30 mm) are approximations. Capture is local and manual; automatic detection, multi-view reconstruction and Antioch runtime validation are pending.
 
+### Interactive 3D tabletop editor
+
+From the repository root, set `OPENAI_API_KEY` in your local `.env` file and start the editor:
+
+```sh
+uv run --with pillow --with numpy python capture/overlay_server.py
+```
+
+Open [the local 3D editor](http://127.0.0.1:8766/), select a walkaround video, and click **Generate 3D scene**. You can enter measured desk dimensions before generating. The editor sends up to six sampled frames together in one vision request. Drag objects on the desk, drag the background to orbit, or use **Top view** for placement. Scene edits and validation run locally.
+
+**Download USD scene** saves the edited poses and attachments. An overhang shows a warning and allows export. Intersecting solids or separated attachment surfaces block export until you adjust the placement.
+
 ### AI-assisted tabletop capture
 
 The capture covers the tabletop surface and the objects it carries. Photograph the outline from above and include an angled view for object heights and laptop lid tilt.

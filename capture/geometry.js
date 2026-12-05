@@ -47,6 +47,13 @@ function buildScene(points, {width,depth,screen,angle}) {
   const up=[0,0,1];
   const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
   function box(name,axes,sizes,center,color) {
+    if (name !== 'Desktop') {
+      for (const [coordinate, limit] of [width, depth].entries()) {
+        const radius = axes.reduce((sum, axis, i) => sum + Math.abs(axis[coordinate]) * sizes[i] / 2, 0);
+        if (center[coordinate] - radius < -0.0001 || center[coordinate] + radius > limit + 0.0001)
+          throw Error(name+' extends outside the tabletop boundary. Check the marked points and measurements.');
+      }
+    }
     const matrix=axes.map((axis,i)=>[...axis.map(v=>v*sizes[i]),0]).concat([[...center,1]]);
     const tuple=v=>'('+v.join(', ')+')';
     return '    def Cube "'+name+'" (\n        prepend apiSchemas = ["PhysicsCollisionAPI"]\n    )\n    {\n        double size = 1\n        matrix4d xformOp:transform = '+tuple(matrix.map(tuple))+'\n        uniform token[] xformOpOrder = ["xformOp:transform"]\n        color3f[] primvars:displayColor = ['+tuple(color)+']\n    }\n';
