@@ -33,15 +33,28 @@ class Desk:
 
 @dataclass(frozen=True)
 class Mount:
+    """Robot pedestal standing on the floor beside the desk; the robot base sits on its top."""
+
     position: tuple[float, float]
+    height: float | None = None  # pedestal top above the floor; defaults to the desk height
+    pedestal_size: float = 0.25  # square footprint side
+
+    def top(self, desk: Desk) -> float:
+        return desk.height if self.height is None else self.height
 
 
 @dataclass(frozen=True)
 class Bin:
     center: tuple[float, float]
     inner_size: tuple[float, float]
-    wall_height: float = 0.06
-    wall_thickness: float = 0.01
+    wall_height: float = 0.12
+    wall_thickness: float = 0.008
+    flare_deg: float = 6.0  # walls lean outward, so the opening is wider than the floor
+
+    def outer_half_extent(self) -> tuple[float, float]:
+        """Half footprint at the rim, including wall thickness and flare."""
+        grow = self.wall_thickness + self.wall_height * math.tan(math.radians(self.flare_deg))
+        return self.inner_size[0] / 2 + grow, self.inner_size[1] / 2 + grow
 
 
 @dataclass(frozen=True)
@@ -65,7 +78,7 @@ class SceneSpec:
         if not self.name or "/" in self.name:
             raise ValueError("name must be a non-empty single path segment")
         positives = [*self.desk.size, self.desk.height, *self.bin.inner_size, self.bin.wall_height]
-        positives += [self.bin.wall_thickness]
+        positives += [self.bin.wall_thickness, self.mount.pedestal_size, self.mount.top(self.desk)]
         for can in self.cans:
             positives += [can.radius, can.height, can.mass]
         if any(value <= 0 for value in positives):
@@ -73,9 +86,15 @@ class SceneSpec:
         if not self.cans:
             raise ValueError("at least one can is required")
         half_x, half_y = self.desk.size[0] / 2, self.desk.size[1] / 2
-        bin_half = (self.bin.inner_size[0] / 2 + self.bin.wall_thickness, self.bin.inner_size[1] / 2 + self.bin.wall_thickness)
-        if not _inside(self.mount.position, half_x, half_y, 0.0):
-            raise ValueError("robot mount must be on the desk top")
+        bin_half = self.bin.outer_half_extent()
+        if not 0 <= self.bin.flare_deg < 30:
+            raise ValueError("bin flare must be between 0 and 30 degrees")
+        ped = self.mount.pedestal_size / 2
+        gap = max(abs(self.mount.position[0]) - half_x, abs(self.mount.position[1]) - half_y) - ped
+        if gap < 0:
+            raise ValueError("robot pedestal must stand off the desk, not overlap it")
+        if gap > 0.2:
+            raise ValueError("robot pedestal must be within 0.2 m of the desk edge")
         if not _inside(self.bin.center, half_x - bin_half[0], half_y - bin_half[1], 0.0):
             raise ValueError("bin must sit fully on the desk top")
         if _distance(self.bin.center, self.mount.position) > FRANKA_REACH_M:
@@ -115,12 +134,17 @@ def load_spec(path: str | Path) -> SceneSpec:
     spec = SceneSpec(
         name=data["name"],
         desk=Desk(size=_pair(data["desk"]["size"]), height=float(data["desk"]["height"])),
-        mount=Mount(position=_pair(data["robot_mount"]["position"])),
+        mount=Mount(
+            position=_pair(data["robot_mount"]["position"]),
+            height=float(data["robot_mount"]["height"]) if "height" in data["robot_mount"] else None,
+            pedestal_size=float(data["robot_mount"].get("pedestal_size", 0.25)),
+        ),
         bin=Bin(
             center=_pair(data["bin"]["center"]),
             inner_size=_pair(data["bin"]["inner_size"]),
-            wall_height=float(data["bin"].get("wall_height", 0.06)),
-            wall_thickness=float(data["bin"].get("wall_thickness", 0.01)),
+            wall_height=float(data["bin"].get("wall_height", 0.12)),
+            wall_thickness=float(data["bin"].get("wall_thickness", 0.008)),
+            flare_deg=float(data["bin"].get("flare_deg", 6.0)),
         ),
         cans=tuple(
             Can(

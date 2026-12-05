@@ -5,6 +5,8 @@ desk (``support``), the cans (``target``), the bin (``goal``, with ``task:goal_m
 bounds) and the robot mount (``robot_base``). Generated and scanned desks are evaluated the same way.
 """
 
+from typing import Literal
+
 import antioch
 
 logger = antioch.Logger("desk")
@@ -22,7 +24,7 @@ FRANKA_EXTENSION = "isaacsim.robot.experimental.manipulators.examples"
 HAND_TO_FINGERTIP_M = 0.10  # panda_hand origin sits about this far above the fingertip pads
 GRIP_BELOW_TOP_M = 0.03  # grasp the can this far below its top rim
 CLEARANCE_M = 0.15  # hover height above the grasp/release point
-RELEASE_BOTTOM_ABOVE_GOAL_M = 0.10  # can bottom height over the bin floor when released (clears walls)
+RELEASE_ABOVE_RIM_M = 0.04  # can bottom clearance over the bin rim (goal_max z) when released
 SAMPLE_EVERY = 6  # log at 10 Hz with 60 Hz physics
 VIDEO_EVERY = 2  # 30 fps video of 60 Hz physics, so it plays at true sim speed
 VIDEO_SIZE = (960, 540)
@@ -134,10 +136,28 @@ def discover(stage, root_path: str) -> dict:
     }
 
 
-def review_view(goal_center, desk_top: float) -> tuple[list[float], list[float]]:
-    """Eye and look-at point for the review camera: an elevated three-quarter view of robot, cans and bin."""
-    tx, ty = float(goal_center[0]) + 0.3, float(goal_center[1]) - 0.2
-    return [tx + 1.3, ty - 1.3, desk_top + 0.9], [tx, ty, desk_top]
+REVIEW_OFFSET = (1.15, -1.45, 0.95)  # eye relative to the look-at point: elevated front-right three-quarter view
+REVIEW_FOCAL_MM = 22.0
+DROP_SPREAD = 0.4  # spread drop points across this fraction of the bin opening's half-width
+# Drop-point quadrant per can (cycled): opposite corners first so consecutive cans don't land on each other.
+DROP_PATTERN = ((-1, -1), (1, 1), (-1, 1), (1, -1))
+
+
+def drop_point(index: int, goal_min, goal_max, pattern: str) -> tuple[float, float]:
+    """Where to release can ``index`` over the bin: its centre, or a per-can quadrant of the opening."""
+    cx, cy = (goal_min[0] + goal_max[0]) / 2, (goal_min[1] + goal_max[1]) / 2
+    if pattern == "center":
+        return float(cx), float(cy)
+    sx, sy = DROP_PATTERN[index % len(DROP_PATTERN)]
+    hx, hy = (goal_max[0] - goal_min[0]) / 2, (goal_max[1] - goal_min[1]) / 2
+    return float(cx + sx * DROP_SPREAD * hx), float(cy + sy * DROP_SPREAD * hy)
+
+
+def review_view(points, desk_top: float) -> tuple[list[float], list[float]]:
+    """Eye and look-at point framing the robot, the cans and the bin, with headroom for the raised arm."""
+    xy = [sum(float(p[0]) for p in points) / len(points), sum(float(p[1]) for p in points) / len(points)]
+    target = [xy[0], xy[1], desk_top + 0.3]
+    return [t + o for t, o in zip(target, REVIEW_OFFSET, strict=True)], target
 
 
 def place_camera(stage, path: str, eye, target, up=(0.0, 0.0, 1.0), focal_length: float = 24.0):
@@ -178,7 +198,7 @@ def set_review_blueprint(run: antioch.ScenarioRun, can_count: int) -> None:
     )
 
 
-def capture_images(run: antioch.ScenarioRun, output, target) -> None:
+def capture_images(run: antioch.ScenarioRun, output, eye, target) -> None:
     """Save a perspective and a top-down PNG of the final state; never fails the task."""
     import numpy as np
     import omni.replicator.core as rep
@@ -190,7 +210,7 @@ def capture_images(run: antioch.ScenarioRun, output, target) -> None:
     world.pause()
     rep.orchestrator.set_capture_on_play(False)
     camera = UsdGeom.Camera.Define(stage, "/World/StillCamera")
-    camera.CreateFocalLengthAttr(24)
+    camera.CreateFocalLengthAttr(REVIEW_FOCAL_MM)
     camera.CreateClippingRangeAttr(Gf.Vec2f(0.01, 100))
     camera_op = UsdGeom.Xformable(camera).AddTransformOp()
     product = rep.create.render_product(str(camera.GetPath()), (960, 720))
@@ -198,12 +218,12 @@ def capture_images(run: antioch.ScenarioRun, output, target) -> None:
     rgb.attach([product])
     tx, ty, tz = target
     views = {
-        "perspective": ([tx + 1.3, ty - 1.3, tz + 0.9], Gf.Vec3d(0, 0, 1)),
-        "top": ([tx, ty, tz + 1.8], Gf.Vec3d(0, 1, 0)),
+        "perspective": (list(eye), Gf.Vec3d(0, 0, 1)),
+        "top": ([tx, ty, tz + 2.2], Gf.Vec3d(0, 1, 0)),
     }
     try:
-        for name, (eye, up) in views.items():
-            camera_op.Set(Gf.Matrix4d().SetLookAt(Gf.Vec3d(*eye), Gf.Vec3d(tx, ty, tz), up).GetInverse())
+        for name, (view_eye, up) in views.items():
+            camera_op.Set(Gf.Matrix4d().SetLookAt(Gf.Vec3d(*view_eye), Gf.Vec3d(tx, ty, tz), up).GetInverse())
             frame = None
             for _ in range(3):
                 world.render()
@@ -230,6 +250,7 @@ def clear_desk(
     scene_version: str = "",
     seed: int = 1,
     xy_jitter_m: float = antioch.param(0.0, ge=0.0, le=0.05, description="Uniform XY noise on each can"),
+    drop_pattern: Literal["spread", "center"] = "spread",
 ) -> None:
     """Pick every can off the desk and drop it in the bin; record why each can was or wasn't cleared."""
     import json
@@ -276,8 +297,8 @@ def clear_desk(
     # Evidence: an MP4 from a fixed review camera at true sim speed, plus a Rerun timeline (camera
     # frames at 10 Hz, can heights, hand position, gripper opening, phase log). Neither may change
     # the verdict. The engine image's runtime predates run.record_video, so we encode with ffmpeg.
-    eye, look_at = review_view(goal_center, desk_top)
-    place_camera(stage, "/World/ReviewCamera", eye, look_at)
+    eye, look_at = review_view([task["mount"], goal_center, *cans.get_world_poses()[0].numpy()], desk_top)
+    place_camera(stage, "/World/ReviewCamera", eye, look_at, focal_length=REVIEW_FOCAL_MM)
     output = Path("outputs/clear-desk")
     output.mkdir(parents=True, exist_ok=True)
     review_rgb = review_product = video = None
@@ -307,6 +328,12 @@ def clear_desk(
     step = 0
     error = None
     last_phase = None
+    landed: dict[int, bool] = {}  # can -> over the bin right after its own drop
+    displaced: dict[int, dict] = {}  # can -> when and by what it left the bin afterwards
+
+    def over_bin(pos, height: float) -> bool:
+        """XY inside the opening and no more than one can height above the rim (stacked or perched counts)."""
+        return bool(np.all(pos[:2] >= goal_min[:2]) and np.all(pos[:2] <= goal_max[:2]) and pos[2] <= goal_max[2] + height)
     wall_start = time.monotonic()
 
     def advance(phase: str, index: int) -> None:
@@ -330,6 +357,10 @@ def clear_desk(
                         video = None
         if step % SAMPLE_EVERY == 0:
             positions, _ = can_poses()
+            for j, was_over in landed.items():
+                if was_over and j not in displaced and not over_bin(positions[j], task["target_heights"][j]):
+                    displaced[j] = {"t": round(step / 60, 2), "while_can": index, "phase": phase}
+                    logger.value("task/phase", rr.TextLog(f"can {j} left the bin (during can {index}: {phase})"))
             dofs, hand, _ = robot.get_current_state()
             hand = np.asarray(hand).reshape(-1)[:3]
             dofs = np.asarray(dofs).reshape(-1)
@@ -364,7 +395,7 @@ def clear_desk(
                     max_z = max(max_z, float(can_pos[2]))
                     top = can_pos[2] + height / 2
                     grip_hand_z = top - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
-                    release_hand_z = goal_min[2] + RELEASE_BOTTOM_ABOVE_GOAL_M + height - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
+                    release_hand_z = goal_max[2] + RELEASE_ABOVE_RIM_M + height - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
                     if phase == "above":
                         target = [can_pos[0], can_pos[1], grip_hand_z + CLEARANCE_M]
                     elif phase == "descend":
@@ -372,9 +403,9 @@ def clear_desk(
                     elif phase == "lift":
                         target = [record["grasp_xy"][0], record["grasp_xy"][1], desk_top + height + HAND_TO_FINGERTIP_M + CLEARANCE_M]
                     elif phase in ("carry", "release"):
-                        target = [goal_center[0], goal_center[1], release_hand_z]
+                        target = [*drop_point(i, goal_min, goal_max, drop_pattern), release_hand_z]
                     elif phase == "retreat":
-                        target = [goal_center[0], goal_center[1], release_hand_z + 0.1]
+                        target = [*drop_point(i, goal_min, goal_max, drop_pattern), release_hand_z + 0.1]
                     else:
                         target = None
                     if phase == "close" and "tilt_at_grasp_deg" not in record:
@@ -390,6 +421,10 @@ def clear_desk(
                         robot.set_end_effector_pose(position=np.asarray(target), orientation=down)
                     advance(phase, i)
             record["max_lift_m"] = round(max_z - float(start_positions[i][2]), 4)
+            positions, _ = can_poses()
+            landed[i] = over_bin(positions[i], height)
+            record["landed_over_bin"] = landed[i]
+            record["z_after_drop_m"] = round(float(positions[i][2]), 4)
             records.append(record)
         for _ in range(60):
             advance("settle", -1)
@@ -421,8 +456,16 @@ def clear_desk(
         fell_off = bool(pos[2] < desk_top - 0.05)
         lifted = record.get("max_lift_m", 0.0) > 0.05
         held_at_release = record.get("z_at_release_m", 0.0) > desk_top + 0.1
+        perched = bool(
+            np.all(pos[:2] >= goal_min[:2]) and np.all(pos[:2] <= goal_max[:2]) and pos[2] > goal_max[2]
+        )
         if in_bin:
             reason = "none"
+        elif i in displaced:
+            reason = "displaced"
+            record["displaced"] = displaced[i]
+        elif perched:
+            reason = "perched"
         elif fell_off:
             reason = "fell_off"
         elif record.get("tilt_at_grasp_deg", 0.0) > 45:
@@ -444,7 +487,11 @@ def clear_desk(
             }
         )
         cleared += in_bin
-        run.check(f"can_{i} in bin", in_bin, detail=reason)
+        detail = reason
+        if i in displaced:
+            d = displaced[i]
+            detail = f"displaced at t={d['t']} s while handling can {d['while_can']} ({d['phase']})"
+        run.check(f"can_{i} in bin", in_bin, detail=detail)
     run.check("controller ran without exceptions", error is None, detail=str(error))
     run.check("all cans cleared", cleared == len(task["targets"]), detail=f"{cleared}/{len(task['targets'])}")
 
@@ -456,6 +503,7 @@ def clear_desk(
             "scene_version": scene_version,
             "seed": seed,
             "xy_jitter_m": xy_jitter_m,
+            "drop_pattern": drop_pattern,
             "cans_total": len(task["targets"]),
             "cans_cleared": cleared,
             "sim_seconds": round(step / 60, 2),
@@ -466,6 +514,6 @@ def clear_desk(
         }
     )
     try:
-        capture_images(run, output, (float(goal_center[0]) + 0.3, float(goal_center[1]) - 0.2, desk_top))
+        capture_images(run, output, eye, look_at)
     except Exception as exc:  # noqa: BLE001 - evidence capture must not change the verdict
         run.add_result("capture_error", repr(exc))

@@ -38,15 +38,18 @@ def push(spec_path: str) -> tuple[str, str]:
     return name, version
 
 
-def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str) -> dict:
+def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str, drop_patterns: list[str]) -> dict:
     import antioch
 
     params = {"scene_asset": asset, "scene_version": version, "seed": list(range(1, seeds + 1))}
     if jitter:
         params["xy_jitter_m"] = jitter
+    if drop_patterns:
+        params["drop_pattern"] = drop_patterns
+    count = seeds * max(1, len(drop_patterns))
     with antioch.Client() as client:
         submission = client.scenario.run(SCENARIO, set=params, timeout=timeout, stream=False)
-        print(f"eval    invocation {submission.invocation_id} ({seeds} run(s)); waiting…")
+        print(f"eval    invocation {submission.invocation_id} ({count} run(s)); waiting…")
         outcome = submission.wait()
         out_dir = Path("outputs") / submission.invocation_id
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -58,6 +61,7 @@ def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str) 
                     "run_id": run.scenario_run_id,
                     "outcome": str(run.outcome),
                     "seed": results.get("seed"),
+                    "drop_pattern": results.get("drop_pattern"),
                     "cans_cleared": results.get("cans_cleared"),
                     "cans_total": results.get("cans_total"),
                     "failures": [c.get("failure_reason") for c in results.get("cans", [])],
@@ -107,11 +111,15 @@ def ensure_video(run_dir: Path) -> str | None:
 
 
 def print_table(runs: list[dict]) -> None:
-    print(f"\n{'seed':>4}  {'outcome':<10} {'cleared':>7}  failures{'':<30} run")
-    for r in sorted(runs, key=lambda r: r["seed"] or 0):
+    print(f"\n{'seed':>4}  {'drop':<7} {'outcome':<10} {'cleared':>7}  failures{'':<30} run")
+    for r in sorted(runs, key=lambda r: (r["drop_pattern"] or "", r["seed"] or 0)):
         cleared = f"{r['cans_cleared']}/{r['cans_total']}" if r["cans_total"] is not None else "-"
         failures = ",".join(f or "-" for f in r["failures"]) or (r["error"] or "-")
-        print(f"{r['seed'] or '-':>4}  {r['outcome']:<10} {cleared:>7}  {failures:<38} {r['run_id']}")
+        print(f"{r['seed'] or '-':>4}  {r['drop_pattern'] or '-':<7} {r['outcome']:<10} {cleared:>7}  {failures:<38} {r['run_id']}")
+        for can in (r["results"] or {}).get("cans", []):
+            if can.get("displaced"):
+                d = can["displaced"]
+                print(f"      can {can['can']} displaced at t={d['t']} s while handling can {d['while_can']} ({d['phase']})")
         if r.get("video"):
             print(f"      video {r['video']}")
     total = sum(r["cans_total"] or 0 for r in runs)
@@ -126,6 +134,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", type=int, default=1, help="number of seeded runs (1..N)")
     parser.add_argument("--jitter", type=float, default=0.0, help="uniform XY noise per can, metres")
     parser.add_argument("--timeout", default="15m", help="per-run execution timeout")
+    parser.add_argument(
+        "--drop-pattern", nargs="+", choices=["spread", "center"], default=[],
+        help="release point(s) over the bin; several values run as a comparison grid",
+    )
     args = parser.parse_args(argv)
 
     if args.command == "build":
@@ -137,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
             asset, version = push(args.spec)
         else:
             _, asset, version = build(args.spec)
-        summary = evaluate(asset, version, args.seeds, args.jitter, args.timeout)
+        summary = evaluate(asset, version, args.seeds, args.jitter, args.timeout, args.drop_pattern)
         return 0 if all(r["outcome"].endswith("passed") for r in summary["runs"]) else 1
     return 0
 

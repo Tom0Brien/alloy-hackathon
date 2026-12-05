@@ -16,10 +16,12 @@ uv run python -m pipeline all specs/simple_desk.json --seeds 3 --jitter 0.02
 | Stage | Code | What it does |
 | --- | --- | --- |
 | Scene spec | `specs/*.json`, `pipeline/spec.py` | Desk, robot mount, bin and cans in metres; rejects layouts that are off the desk, overlapping or out of reach |
-| Scene USD | `pipeline/build_scene.py` | Writes `build/<name>.usda`: static desk and bin colliders, rigid cans with mass, and `task:role` tags |
+| Scene USD | `pipeline/build_scene.py` | Writes `build/<name>.usda`: a low desk on legs, the robot pedestal beside it, a 12 cm recycling bin with flared walls and a rim, rigid cans with mass, and `task:role` tags |
 | Publish | `python -m pipeline push` | `desk-eval/<name>` in the Alloy asset library, versioned by content hash so republishing is a no-op |
-| Evaluate | `sim/clear_desk.py` | One Antioch run per seed: the Franka picks each can into the bin; per-can checks and failure reasons (`not_lifted`, `dropped`, `tipped`, `fell_off`, `missed_bin`) |
-| Report | `python -m pipeline eval` | Prints a per-run table and writes `outputs/<invocation>/summary.json` with the downloaded artifacts (trajectory, final images) |
+| Evaluate | `sim/clear_desk.py` | One Antioch run per seed: the Franka picks each can into the bin; per-can checks and failure reasons (`displaced`, `perched`, `fell_off`, `tipped`, `not_lifted`, `missed_bin`, `dropped`). A `displaced` can records when it left the bin and which can's handling knocked it out |
+| Report | `python -m pipeline eval` | Prints a per-run table and writes `outputs/<invocation>/summary.json` with the downloaded artifacts: `video.mp4` (encoded locally from the run's frames, at sim speed), final images, trajectory, and `telemetry.rrd` (camera, can heights, hand, gripper and phase log, also in the console's Telemetry pane) |
+
+**A failure the pipeline caught:** dropping every can at the bin's centre (`--drop-pattern center`) lets can 1 land on can 0 and perch above the rim; carrying can 2 in then shoves it over the back wall onto the floor. The run reports `can 1 displaced at t=19.3 s while handling can 2 (carry)`. Spreading drop points across the opening (`spread`, the default) clears all three. Compare both with `--drop-pattern center spread`.
 
 **Scene contract:** the scenario never assumes geometry. It finds prims tagged `task:role` = `support` (desk), `target` (cans), `goal` (bin, with `task:goal_min`/`task:goal_max` bounds) and `robot_base` (mount). A scanned desk only has to carry the same tags to be evaluated the same way.
 

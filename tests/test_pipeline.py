@@ -22,9 +22,12 @@ def test_example_spec_loads():
     "mutate, message",
     [
         (lambda d: d["cans"].append({"position": [0.7, 0.0]}), "not fully on the desk"),
-        (lambda d: d["cans"].append({"position": [-0.45, 0.0]}), "outside its reach"),
-        (lambda d: d["cans"].append({"position": [-0.45, 0.28]}), "overlaps the bin"),
-        (lambda d: d["cans"].append({"position": [-0.1, -0.1]}), "overlap"),
+        (lambda d: d["cans"].append({"position": [-0.56, -0.05]}), "outside its reach"),
+        (lambda d: d["cans"].append({"position": [0.5, 0.0]}), "outside its reach"),
+        (lambda d: d["cans"].append({"position": [-0.42, 0.25]}), "overlaps the bin"),
+        (lambda d: d["cans"].append({"position": [-0.35, -0.15]}), "overlap"),
+        (lambda d: d["robot_mount"].update(position=[-0.6, 0.0]), "off the desk"),
+        (lambda d: d["robot_mount"].update(position=[-1.2, 0.0]), "within 0.2 m"),
         (lambda d: d["cans"][0].update(mass=0), "positive"),
     ],
 )
@@ -51,10 +54,28 @@ def test_scene_has_contract_roles_and_physics(tmp_path):
         prim = stage.GetPrimAtPath(can_path)
         assert prim.HasAPI(UsdPhysics.RigidBodyAPI) and prim.HasAPI(UsdPhysics.CollisionAPI)
         assert UsdPhysics.MassAPI(prim).GetMassAttr().Get() == pytest.approx(0.015)
-    desk = stage.GetPrimAtPath("/Scene/Desk")
-    assert desk.HasAPI(UsdPhysics.CollisionAPI) and not desk.HasAPI(UsdPhysics.RigidBodyAPI)
+    top = stage.GetPrimAtPath("/Scene/Desk/Top")
+    assert top.HasAPI(UsdPhysics.CollisionAPI) and not top.HasAPI(UsdPhysics.RigidBodyAPI)
+    pedestal = stage.GetPrimAtPath("/Scene/Pedestal")
+    assert pedestal.HasAPI(UsdPhysics.CollisionAPI)
     goal = stage.GetPrimAtPath("/Scene/Bin")
-    assert goal.GetCustomDataByKey("task:goal_min")[2] == pytest.approx(0.75)
+    assert goal.GetCustomDataByKey("task:goal_min")[2] == pytest.approx(0.45)
+    assert goal.GetCustomDataByKey("task:goal_max")[2] == pytest.approx(0.45 + 0.008 + 0.12)
+
+
+def test_desk_top_and_mount_heights(tmp_path):
+    from pxr import UsdGeom
+
+    path, _ = write_scene(load_spec(SPEC), tmp_path)
+    stage = Usd.Stage.Open(str(path))
+    bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    desk = bounds.ComputeWorldBound(stage.GetPrimAtPath("/Scene/Desk")).ComputeAlignedRange()
+    assert desk.GetMax()[2] == pytest.approx(0.45)
+    assert desk.GetMin()[2] == pytest.approx(0.0, abs=1e-6)
+    mount = UsdGeom.XformCache().GetLocalToWorldTransform(stage.GetPrimAtPath("/Scene/RobotMount"))
+    assert mount.ExtractTranslation()[2] == pytest.approx(0.45)
+    pedestal = bounds.ComputeWorldBound(stage.GetPrimAtPath("/Scene/Pedestal")).ComputeAlignedRange()
+    assert pedestal.GetMax()[0] < desk.GetMin()[0]  # stands off the desk
 
 
 def test_version_is_content_hash(tmp_path):
@@ -72,3 +93,15 @@ def test_scenario_contract_matches_pipeline():
 
     for name in ["ROLE_KEY", "ROLE_SUPPORT", "ROLE_TARGET", "ROLE_GOAL", "ROLE_ROBOT_BASE", "GOAL_MIN_KEY", "GOAL_MAX_KEY"]:
         assert getattr(scenario, name) == getattr(spec_module, name), name
+
+
+def test_spread_drop_points_are_distinct_and_inside_the_opening():
+    import sim.clear_desk as scenario
+
+    goal_min, goal_max = (-0.55, 0.12, 0.45), (-0.29, 0.38, 0.58)
+    points = [scenario.drop_point(i, goal_min, goal_max, "spread") for i in range(4)]
+    assert len(set(points)) == 4
+    for x, y in points:
+        assert goal_min[0] + 0.0265 < x < goal_max[0] - 0.0265
+        assert goal_min[1] + 0.0265 < y < goal_max[1] - 0.0265
+    assert scenario.drop_point(3, goal_min, goal_max, "center") == pytest.approx((-0.42, 0.25))
