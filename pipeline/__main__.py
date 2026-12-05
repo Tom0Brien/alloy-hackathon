@@ -1,0 +1,114 @@
+"""Scene spec → USD → Antioch asset → clear_desk evaluation.
+
+    uv run python -m pipeline build specs/simple_desk.json
+    uv run python -m pipeline push  specs/simple_desk.json
+    uv run python -m pipeline eval  specs/simple_desk.json --seeds 3 --jitter 0.02
+    uv run python -m pipeline all   specs/simple_desk.json --seeds 3
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from pipeline.build_scene import write_scene
+from pipeline.spec import load_spec
+
+ASSET_PREFIX = "desk-eval"
+SCENARIO = "clear_desk"
+
+
+def build(spec_path: str) -> tuple[Path, str, str]:
+    spec = load_spec(spec_path)
+    path, version = write_scene(spec, "build")
+    print(f"built   {path}  version {version}")
+    return path, f"{ASSET_PREFIX}/{spec.name}", version
+
+
+def push(spec_path: str) -> tuple[str, str]:
+    import antioch
+
+    path, name, version = build(spec_path)
+    description = json.loads(Path(spec_path).read_text()).get("description", f"Desk scene from {spec_path}")
+    with antioch.Client() as client:
+        client.asset.push(path, name=name, version=version, description=description)
+    print(f"pushed  {name}@{version}")
+    return name, version
+
+
+def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str) -> dict:
+    import antioch
+
+    params = {"scene_asset": asset, "scene_version": version, "seed": list(range(1, seeds + 1))}
+    if jitter:
+        params["xy_jitter_m"] = jitter
+    with antioch.Client() as client:
+        submission = client.scenario.run(SCENARIO, set=params, timeout=timeout, stream=False)
+        print(f"eval    invocation {submission.invocation_id} ({seeds} run(s)); waiting…")
+        outcome = submission.wait()
+        out_dir = Path("outputs") / submission.invocation_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        runs = []
+        for run in outcome.runs:
+            results = run.results or {}
+            runs.append(
+                {
+                    "run_id": run.scenario_run_id,
+                    "outcome": str(run.outcome),
+                    "seed": results.get("seed"),
+                    "cans_cleared": results.get("cans_cleared"),
+                    "cans_total": results.get("cans_total"),
+                    "failures": [c.get("failure_reason") for c in results.get("cans", [])],
+                    "error": results.get("error"),
+                    "results": results,
+                }
+            )
+        try:
+            client.scenario.download(invocation_id=submission.invocation_id, output=out_dir)
+        except Exception as error:  # noqa: BLE001 - the summary is still useful without artifacts
+            print(f"warning: artifact download failed: {error}", file=sys.stderr)
+    summary = {"scene_asset": asset, "scene_version": version, "invocation_id": submission.invocation_id, "runs": runs}
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+    print_table(runs)
+    print(f"summary {out_dir / 'summary.json'}")
+    return summary
+
+
+def print_table(runs: list[dict]) -> None:
+    print(f"\n{'seed':>4}  {'outcome':<10} {'cleared':>7}  failures{'':<30} run")
+    for r in sorted(runs, key=lambda r: r["seed"] or 0):
+        cleared = f"{r['cans_cleared']}/{r['cans_total']}" if r["cans_total"] is not None else "-"
+        failures = ",".join(f or "-" for f in r["failures"]) or (r["error"] or "-")
+        print(f"{r['seed'] or '-':>4}  {r['outcome']:<10} {cleared:>7}  {failures:<38} {r['run_id']}")
+    total = sum(r["cans_total"] or 0 for r in runs)
+    cleared = sum(r["cans_cleared"] or 0 for r in runs)
+    print(f"\ncans cleared: {cleared}/{total} across {len(runs)} run(s)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m pipeline", description=__doc__.split("\n\n")[0])
+    parser.add_argument("command", choices=["build", "push", "eval", "all"])
+    parser.add_argument("spec", help="scene spec JSON, e.g. specs/simple_desk.json")
+    parser.add_argument("--seeds", type=int, default=1, help="number of seeded runs (1..N)")
+    parser.add_argument("--jitter", type=float, default=0.0, help="uniform XY noise per can, metres")
+    parser.add_argument("--timeout", default="15m", help="per-run execution timeout")
+    args = parser.parse_args(argv)
+
+    if args.command == "build":
+        build(args.spec)
+    elif args.command == "push":
+        push(args.spec)
+    else:
+        if args.command == "all":
+            asset, version = push(args.spec)
+        else:
+            _, asset, version = build(args.spec)
+        summary = evaluate(asset, version, args.seeds, args.jitter, args.timeout)
+        return 0 if all(r["outcome"].endswith("passed") for r in summary["runs"]) else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

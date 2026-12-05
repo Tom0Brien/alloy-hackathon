@@ -39,3 +39,6 @@ data/
 *.pt
 *.pth
 *.safetensors
+
+# Generated scenes
+build/
