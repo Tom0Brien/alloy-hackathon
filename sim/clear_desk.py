@@ -20,6 +20,8 @@ ROLE_ROBOT_BASE = "robot_base"
 GOAL_MIN_KEY = "task:goal_min"
 GOAL_MAX_KEY = "task:goal_max"
 ROBOT_TYPE_KEY = "task:robot"
+ROLE_CLUTTER = "clutter"
+ROLE_OBSTACLE = "obstacle"
 
 FRANKA_EXTENSION = "isaacsim.robot.experimental.manipulators.examples"
 HAND_TO_FINGERTIP_M = 0.10  # panda_hand origin sits about this far above the fingertip pads
@@ -37,9 +39,53 @@ PHASES = (
     ("close", 30),
     ("lift", 60),
     ("carry", 120),
+    ("lower", 45),  # down into the bin once past any clutter (a no-op without clutter)
     ("release", 30),
     ("retreat", 40),
 )
+
+
+CLUTTER_CLEARANCE_M = 0.05  # carried can's bottom clears the tallest clutter by this much
+HAND_MARGIN_M = 0.04  # hand / fingertip half-width for the clutter-contact proxy
+
+
+def clutter_safe_hand_z(task: dict, height: float) -> float:
+    """Lowest hand height that keeps a carried can of ``height`` above all clutter (-inf without clutter)."""
+    if not task["clutter"]:
+        return float("-inf")
+    top = max(box["max"][2] for box in task["clutter"])
+    return top + CLUTTER_CLEARANCE_M + height - GRIP_BELOW_TOP_M + HAND_TO_FINGERTIP_M
+
+
+def inside_box(point, box: dict, margin_xy: float, margin_z: float) -> bool:
+    lo, hi = box["min"], box["max"]
+    return (
+        lo[0] - margin_xy <= point[0] <= hi[0] + margin_xy
+        and lo[1] - margin_xy <= point[1] <= hi[1] + margin_xy
+        and lo[2] - margin_z <= point[2] <= hi[2] + margin_z
+    )
+
+
+def clutter_contacts(task: dict, hand_pos, can_positions, seen: dict, t: float, index: int, phase: str) -> list[str]:
+    """Proxy for contact with clutter: the hand, fingertips or a can entering a clutter box (plus margins).
+
+    Records the first time each (object, clutter) pair meets in ``seen``; returns newly recorded labels.
+    """
+    import numpy as np
+
+    hand_pos = np.asarray(hand_pos, dtype=float)
+    probes = [("hand", hand_pos, HAND_MARGIN_M, HAND_MARGIN_M)]
+    probes.append(("fingertips", hand_pos - np.array([0.0, 0.0, HAND_TO_FINGERTIP_M]), HAND_MARGIN_M, HAND_MARGIN_M))
+    for j, pos in enumerate(can_positions):
+        probes.append((f"can_{j}", np.asarray(pos), 0.0265, task["target_heights"][j] / 2))
+    new = []
+    for what, point, mxy, mz in probes:
+        for box in task["clutter"]:
+            key = f"{what}~{box['name']}"
+            if key not in seen and inside_box(point, box, mxy, mz):
+                seen[key] = {"t": round(t, 2), "while_can": index, "phase": phase}
+                new.append(key)
+    return new
 
 
 class SimTimeVideo:
@@ -114,7 +160,7 @@ def discover(stage, root_path: str) -> dict:
 
     from pxr import Usd, UsdGeom
 
-    found = {ROLE_SUPPORT: [], ROLE_TARGET: [], ROLE_GOAL: [], ROLE_ROBOT_BASE: []}
+    found = {ROLE_SUPPORT: [], ROLE_TARGET: [], ROLE_GOAL: [], ROLE_ROBOT_BASE: [], ROLE_CLUTTER: [], ROLE_OBSTACLE: []}
     for prim in Usd.PrimRange(stage.GetPrimAtPath(root_path)):
         role = prim.GetCustomDataByKey(ROLE_KEY)
         if role in found:
@@ -144,7 +190,15 @@ def discover(stage, root_path: str) -> dict:
         "support_max_xy": [float(support_box.GetMax()[0]), float(support_box.GetMax()[1])],
         "targets": [str(p.GetPath()) for p in targets],
         "target_heights": [float(h) for h in heights],
+        "clutter": [_box_record(bounds, p) for p in found[ROLE_CLUTTER]],
+        "obstacles": [_box_record(bounds, p) for p in found[ROLE_OBSTACLE]],
     }
+
+
+def _box_record(bounds, prim) -> dict:
+    box = bounds.ComputeWorldBound(prim).ComputeAlignedRange()
+    name = prim.GetCustomDataByKey("task:name") or prim.GetName()
+    return {"name": f"{name}@{prim.GetName()}", "min": [float(v) for v in box.GetMin()], "max": [float(v) for v in box.GetMax()]}
 
 
 REVIEW_OFFSET = (1.15, -1.45, 0.95)  # eye relative to the look-at point: elevated front-right three-quarter view
@@ -340,6 +394,7 @@ def clear_desk(
     step = 0
     error = None
     last_phase = None
+    contacts: dict[str, dict] = {}  # "<object>~<clutter>" -> first time they met (proxy)
     landed: dict[int, bool] = {}  # can -> over the bin right after its own drop
     displaced: dict[int, dict] = {}  # can -> when and by what it left the bin afterwards
 
@@ -376,6 +431,8 @@ def clear_desk(
             dofs, hand, _ = robot.get_current_state()
             hand = np.asarray(hand).reshape(-1)[:3]
             dofs = np.asarray(dofs).reshape(-1)
+            for key in clutter_contacts(task, hand, positions, contacts, step / 60, index, phase):
+                logger.value("task/phase", rr.TextLog(f"clutter contact (proxy): {key}"))
             for j, pos in enumerate(positions):
                 logger.scalar(f"cans/can_{j}", float(pos[2] - desk_top))
             for axis, value in zip("xyz", hand, strict=True):
@@ -413,8 +470,12 @@ def clear_desk(
                     elif phase == "descend":
                         target = [can_pos[0], can_pos[1], grip_hand_z]
                     elif phase == "lift":
-                        target = [record["grasp_xy"][0], record["grasp_xy"][1], desk_top + height + HAND_TO_FINGERTIP_M + CLEARANCE_M]
-                    elif phase in ("carry", "release"):
+                        lift_z = max(desk_top + height + HAND_TO_FINGERTIP_M + CLEARANCE_M, clutter_safe_hand_z(task, height))
+                        target = [record["grasp_xy"][0], record["grasp_xy"][1], lift_z]
+                    elif phase == "carry":
+                        carry_hand_z = max(release_hand_z, clutter_safe_hand_z(task, height))
+                        target = [*drop_point(i, goal_min, goal_max, drop_pattern), carry_hand_z]
+                    elif phase in ("lower", "release"):
                         target = [*drop_point(i, goal_min, goal_max, drop_pattern), release_hand_z]
                     elif phase == "retreat":
                         target = [*drop_point(i, goal_min, goal_max, drop_pattern), release_hand_z + 0.1]
@@ -505,6 +566,7 @@ def clear_desk(
             detail = f"displaced at t={d['t']} s while handling can {d['while_can']} ({d['phase']})"
         run.check(f"can_{i} in bin", in_bin, detail=detail)
     run.check("controller ran without exceptions", error is None, detail=str(error))
+    run.check("no clutter contact (proxy)", not contacts, detail=json.dumps(contacts) if contacts else "none")
     run.check("all cans cleared", cleared == len(task["targets"]), detail=f"{cleared}/{len(task['targets'])}")
 
     (output / "trajectory.json").write_text(json.dumps({"task": task, "samples": trajectory}))
@@ -516,6 +578,8 @@ def clear_desk(
             "seed": seed,
             "xy_jitter_m": xy_jitter_m,
             "drop_pattern": drop_pattern,
+            "clutter": [box["name"] for box in task["clutter"]],
+            "clutter_contacts": contacts,
             "cans_total": len(task["targets"]),
             "cans_cleared": cleared,
             "sim_seconds": round(step / 60, 2),
@@ -944,7 +1008,12 @@ def clear_desk_mobile(
     obstacles = [
         (desk_rect[0] - inflate, desk_rect[1] - inflate, desk_rect[2] + inflate, desk_rect[3] + inflate),
         (bin_rect[0] - inflate, bin_rect[1] - inflate, bin_rect[2] + inflate, bin_rect[3] + inflate),
+        *[
+            (b["min"][0] - inflate, b["min"][1] - inflate, b["max"][0] + inflate, b["max"][1] + inflate)
+            for b in task["obstacles"]
+        ],
     ]
+    floor_obstacles = [(b["min"][0], b["min"][1], b["max"][0], b["max"][1]) for b in task["obstacles"]]
 
     def can_poses():
         positions, orientations = cans.get_world_poses()
@@ -987,6 +1056,8 @@ def clear_desk_mobile(
     landed: dict[int, bool] = {}
     displaced: dict[int, dict] = {}
     min_desk_gap = math.inf
+    min_obstacle_gap = math.inf
+    contacts: dict[str, dict] = {}
     route_failures = []
     wall_start = time.monotonic()
 
@@ -994,7 +1065,7 @@ def clear_desk_mobile(
         return bool(np.all(pos[:2] >= goal_min[:2]) and np.all(pos[:2] <= goal_max[:2]) and pos[2] <= goal_max[2] + height)
 
     def advance(phase: str, index: int, arm_targets=None) -> None:
-        nonlocal step, last_phase, video, min_desk_gap
+        nonlocal step, last_phase, video, min_desk_gap, min_obstacle_gap
         robot.set_dof_position_targets(base_target, dof_indices=base_idx)
         robot.set_dof_position_targets(np.asarray(fingers), dof_indices=finger_idx)
         if arm_targets is not None:
@@ -1003,6 +1074,8 @@ def clear_desk_mobile(
         step += 1
         q = robot.get_dof_positions().numpy()[0]
         min_desk_gap = min(min_desk_gap, footprint_gap(q[base_idx][:2], float(q[base_idx][2]), desk_rect, geom))
+        for rect in floor_obstacles:
+            min_obstacle_gap = min(min_obstacle_gap, footprint_gap(q[base_idx][:2], float(q[base_idx][2]), rect, geom))
         if (phase, index) != last_phase:
             logger.value("task/phase", rr.TextLog(f"can {index}: {phase}" if index >= 0 else phase))
             last_phase = (phase, index)
@@ -1020,6 +1093,8 @@ def clear_desk_mobile(
         if step % SAMPLE_EVERY == 0:
             positions, _ = can_poses()
             hand_pos = hand.get_world_poses()[0].numpy()[0]
+            for key in clutter_contacts(task, hand_pos, positions, contacts, step / 60, index, phase):
+                logger.value("task/phase", rr.TextLog(f"clutter contact (proxy): {key}"))
             for j, was_over in landed.items():
                 if was_over and j not in displaced and not over_bin(positions[j], task["target_heights"][j]):
                     displaced[j] = {"t": round(step / 60, 2), "while_can": index, "phase": phase}
@@ -1103,7 +1178,10 @@ def clear_desk_mobile(
         reach = geom.arm_forward + STOW_FORWARD_M
         return [base_target[0] + math.cos(yaw) * reach, base_target[1] + math.sin(yaw) * reach, height_z]
 
-    carry_z = desk_top + max(task["target_heights"]) + HAND_TO_FINGERTIP_M + CLEARANCE_M
+    carry_z = max(
+        desk_top + max(task["target_heights"]) + HAND_TO_FINGERTIP_M + CLEARANCE_M,
+        clutter_safe_hand_z(task, max(task["target_heights"])),
+    )
     try:
         fingers = FINGERS_OPEN
         arm_to(stow_point(carry_z), 90, "stow", -1)
@@ -1138,7 +1216,7 @@ def clear_desk_mobile(
             record["max_lift_m"] = round(max_z - float(start_positions[i][2]), 4)
             drive([pre], yaw, "back_off", i)
             bpre, bpose, byaw = bin_approach(
-                tuple(goal_center[:2]), bin_half, tuple(base_target[:2]), desk_rect, keep_out=obstacles[:1], geom=geom
+                tuple(goal_center[:2]), bin_half, tuple(base_target[:2]), desk_rect, keep_out=[obstacles[0], *obstacles[2:]], geom=geom
             )
             route_to(bpre, bpose, byaw, "drive_to_bin", i)
             positions, _ = can_poses()
@@ -1233,6 +1311,13 @@ def clear_desk_mobile(
         min_desk_gap >= 0.0,
         detail=f"min gap {min_desk_gap:.3f} m",
     )
+    if floor_obstacles:
+        run.check(
+            "base footprint stayed clear of floor obstacles (proxy)",
+            min_obstacle_gap >= 0.0,
+            detail=f"min gap {min_obstacle_gap:.3f} m",
+        )
+    run.check("no clutter contact (proxy)", not contacts, detail=json.dumps(contacts) if contacts else "none")
     run.check("all cans cleared", cleared == len(records), detail=f"{cleared}/{len(records)}")
 
     (output / "trajectory.json").write_text(json.dumps({"task": task, "samples": trajectory}))
@@ -1251,10 +1336,152 @@ def clear_desk_mobile(
             "wall_seconds": round(wall_seconds, 2),
             "realtime_factor": round(step / 60 / wall_seconds, 3) if wall_seconds > 0 else None,
             "min_base_desk_gap_m": round(float(min_desk_gap), 4),
+            "min_base_obstacle_gap_m": round(float(min_obstacle_gap), 4) if floor_obstacles else None,
+            "clutter": [box["name"] for box in task["clutter"]],
+            "clutter_contacts": contacts,
             "error": error,
             "cans": records,
         }
     )
+    try:
+        capture_images(run, output, eye, look_at)
+    except Exception as exc:  # noqa: BLE001
+        run.add_result("capture_error", repr(exc))
+
+
+# ── Scene acceptance: is the world itself sound, before any robot is judged on it? ───────────────
+
+
+@antioch.scenario(
+    tags=["scene-check"],
+    # Physics steps without rendering, so keep the viewport rendering for the final stills; without it the
+    # Replicator capture stalls for minutes ("renderer failed to advance"), as in the starter's workcell check.
+    config=antioch.SimulationConfig(physics_dt=1 / 120, render_dt=1 / 60, viewport_updates=True),
+)
+def scene_check(
+    run: antioch.ScenarioRun,
+    scene_asset: str = "desk-eval/simple-desk",
+    scene_version: str = "",
+    settle_s: float = antioch.param(2.0, ge=0.5, le=10.0, description="Seconds to let everything settle"),
+) -> None:
+    """Drop probes on the desk and let the scene settle with no robot: separates scene problems from robot failures."""
+    import json
+    import math
+    from pathlib import Path
+
+    import numpy as np
+    from isaacsim.core.api.objects import DynamicCuboid
+    from isaacsim.core.experimental.prims import RigidPrim
+    from pxr import Usd, UsdLux, UsdPhysics
+
+    world = antioch.world()
+    stage = antioch.stage()
+    antioch.load_asset(scene_asset, prim_path="/World/Scene", version=scene_version or None)
+    world.scene.add_ground_plane()
+    UsdLux.DomeLight.Define(stage, "/World/Light").CreateIntensityAttr(1500)
+    task = discover(stage, "/World/Scene")
+    run.check("scene follows the task contract", bool(task["targets"]), detail=f"{len(task['targets'])} targets")
+    if not task["targets"]:
+        return
+    desk_top = task["support_top_z"]
+    (xmin, ymin), (xmax, ymax) = task["support_min_xy"], task["support_max_xy"]
+
+    # Static parts must not be dynamic: clutter, obstacles and the desk.
+    dynamic = []
+    for prim in Usd.PrimRange(stage.GetPrimAtPath("/World/Scene")):
+        role = prim.GetCustomDataByKey(ROLE_KEY)
+        if role in (ROLE_SUPPORT, ROLE_CLUTTER, ROLE_OBSTACLE):
+            dynamic += [str(p.GetPath()) for p in Usd.PrimRange(prim) if p.HasAPI(UsdPhysics.RigidBodyAPI)]
+    run.check("desk, clutter and obstacles are static", not dynamic, detail=json.dumps(dynamic) if dynamic else "ok")
+
+    cans = RigidPrim(paths=task["targets"])
+    positions0 = cans.get_world_poses()[0].numpy()
+    inside = [
+        f"{task['targets'][j]}~{box['name']}"
+        for j, pos in enumerate(positions0)
+        for box in task["clutter"]
+        if inside_box(pos, box, 0.0265, task["target_heights"][j] / 2 - 0.005)
+    ]
+    run.check("no target starts inside clutter", not inside, detail=json.dumps(inside) if inside else "ok")
+
+    # Probe cubes on a 3 x 3 grid over the desk, skipping spots taken by clutter, targets or the bin.
+    goal_min, goal_max = task["goal_min"], task["goal_max"]
+    probes, skipped = [], 0
+    for fx in (-0.6, 0.0, 0.6):
+        for fy in (-0.6, 0.0, 0.6):
+            x = (xmin + xmax) / 2 + fx * (xmax - xmin) / 2
+            y = (ymin + ymax) / 2 + fy * (ymax - ymin) / 2
+            blocked = any(inside_box((x, y, desk_top + 0.01), box, 0.05, 0.05) for box in task["clutter"])
+            blocked |= any(math.dist((x, y), p[:2]) < 0.08 for p in positions0)
+            blocked |= goal_min[0] - 0.05 <= x <= goal_max[0] + 0.05 and goal_min[1] - 0.05 <= y <= goal_max[1] + 0.05
+            if blocked:
+                skipped += 1
+                continue
+            probes.append(
+                world.scene.add(
+                    DynamicCuboid(
+                        prim_path=f"/World/Probe_{len(probes)}",
+                        name=f"probe_{len(probes)}",
+                        position=np.array([x, y, desk_top + 0.15]),
+                        size=0.04,
+                        mass=0.04,
+                        color=np.array([0.9, 0.5, 0.1]),
+                    )
+                )
+            )
+    world.reset()
+    for _ in range(int(settle_s * 120)):
+        run.raise_if_cancelled()
+        world.step(render=False)
+
+    probe_z = [float(p.get_world_pose()[0][2]) for p in probes]
+    probe_err = [abs(z - (desk_top + 0.02)) for z in probe_z]
+    run.check(
+        "desk supports objects",
+        bool(probes) and max(probe_err) < 0.005,
+        detail=f"{len(probes)} probes, worst {max(probe_err) * 1000:.1f} mm off the desk top ({skipped} spots skipped)" if probes else "no free spot for probes",
+    )
+    positions1, orientations1 = (a.numpy() for a in cans.get_world_poses())
+    moved = np.linalg.norm(positions1 - positions0, axis=1)
+    tilts = [tilt_deg(q) for q in orientations1]
+    run.check(
+        "targets are stable",
+        bool(np.all(moved < 0.01)) and max(tilts) < 5.0,
+        detail=f"max move {moved.max() * 1000:.1f} mm, max tilt {max(tilts):.1f} deg",
+    )
+    on_desk = [
+        bool(xmin <= p[0] <= xmax and ymin <= p[1] <= ymax and abs(p[2] - (desk_top + h / 2)) < 0.01)
+        for p, h in zip(positions1, task["target_heights"], strict=True)
+    ]
+    run.check("targets rest on the desk top", all(on_desk), detail=str(on_desk))
+
+    robot_type = task["robot_type"]
+    if robot_type in GEOMETRY:
+        geom = GEOMETRY[robot_type]
+        start = task["mount"][:2]
+        gaps = {"desk": footprint_gap(start, task["mount_yaw"], (xmin, ymin, xmax, ymax), geom)}
+        gaps["bin"] = footprint_gap(start, task["mount_yaw"], (goal_min[0], goal_min[1], goal_max[0], goal_max[1]), geom)
+        for box in task["obstacles"]:
+            gaps[box["name"]] = footprint_gap(start, task["mount_yaw"], (box["min"][0], box["min"][1], box["max"][0], box["max"][1]), geom)
+        run.check("robot start is free", min(gaps.values()) >= 0.0, detail=json.dumps({k: round(v, 3) for k, v in gaps.items()}))
+
+    run.add_results(
+        {
+            "scene_asset": scene_asset,
+            "scene_version": scene_version,
+            "desk_top_z": desk_top,
+            "desk_xy": [xmin, ymin, xmax, ymax],
+            "probe_z": probe_z,
+            "target_moves_m": [round(float(m), 4) for m in moved],
+            "target_tilts_deg": [round(t, 2) for t in tilts],
+            "clutter": [box["name"] for box in task["clutter"]],
+            "obstacles": [box["name"] for box in task["obstacles"]],
+        }
+    )
+    output = Path("outputs/scene-check")
+    output.mkdir(parents=True, exist_ok=True)
+    points = [(xmin, ymin), (xmax, ymax), (goal_min[0], goal_min[1]), tuple(task["mount"][:2])]
+    eye, look_at = review_view(points, desk_top)
     try:
         capture_images(run, output, eye, look_at)
     except Exception as exc:  # noqa: BLE001

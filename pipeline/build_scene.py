@@ -12,8 +12,10 @@ from pipeline.spec import (
     GOAL_MAX_KEY,
     GOAL_MIN_KEY,
     ROBOT_TYPE_KEY,
+    ROLE_CLUTTER,
     ROLE_GOAL,
     ROLE_KEY,
+    ROLE_OBSTACLE,
     ROLE_ROBOT_BASE,
     ROLE_SUPPORT,
     ROLE_TARGET,
@@ -26,6 +28,8 @@ PEDESTAL_COLOR = (0.45, 0.47, 0.5)
 BIN_COLOR = (0.13, 0.33, 0.22)  # recycling-bin green plastic
 RIM_COLOR = (0.1, 0.26, 0.17)
 CAN_COLOR = (0.62, 0.66, 0.74)  # brushed aluminium
+CLUTTER_COLOR = (0.35, 0.37, 0.4)
+OBSTACLE_COLOR = (0.5, 0.45, 0.4)
 
 DESK_TOP_THICKNESS = 0.03
 DESK_LEG = 0.04
@@ -53,29 +57,40 @@ def _box(
     return cube
 
 
-def build_stage(spec: SceneSpec) -> Usd.Stage:
-    """Return an in-memory stage for the spec. Static parts are colliders; cans are rigid bodies."""
+def new_stage(name: str) -> Usd.Stage:
+    """Empty Z-up metre stage with ``/Scene`` as its default prim."""
     stage = Usd.Stage.CreateInMemory()
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     UsdPhysics.SetStageKilogramsPerUnit(stage, 1.0)
     root = UsdGeom.Xform.Define(stage, "/Scene")
     stage.SetDefaultPrim(root.GetPrim())
-    root.GetPrim().SetCustomDataByKey("task:spec_name", spec.name)
+    root.GetPrim().SetCustomDataByKey("task:spec_name", name)
+    return stage
 
+
+def add_desk(stage: Usd.Stage, spec: SceneSpec) -> None:
+    """A desktop on four legs, centred at the origin, tagged as the support."""
     top = spec.desk.height
     sx, sy = spec.desk.size
     desk = UsdGeom.Xform.Define(stage, "/Scene/Desk")
     desk.GetPrim().SetCustomDataByKey(ROLE_KEY, ROLE_SUPPORT)
     _box(stage, "/Scene/Desk/Top", (0.0, 0.0, top - DESK_TOP_THICKNESS / 2), (sx, sy, DESK_TOP_THICKNESS), DESK_COLOR)
-    leg_h = top - DESK_TOP_THICKNESS
-    for i, (lx, ly) in enumerate((x, y) for x in (-1, 1) for y in (-1, 1)):
-        center = (lx * (sx / 2 - DESK_LEG_INSET), ly * (sy / 2 - DESK_LEG_INSET), leg_h / 2)
-        _box(stage, f"/Scene/Desk/Leg_{i}", center, (DESK_LEG, DESK_LEG, leg_h), LEG_COLOR)
+    add_desk_legs(stage, "/Scene/Desk", (-sx / 2, -sy / 2, sx / 2, sy / 2), top - DESK_TOP_THICKNESS)
 
+
+def add_desk_legs(stage: Usd.Stage, parent: str, rect, underside_z: float) -> None:
+    """Four static legs from the floor to ``underside_z`` near the corners of ``rect`` (xmin, ymin, xmax, ymax)."""
+    xmin, ymin, xmax, ymax = rect
+    corners = [(x, y) for x in (xmin + DESK_LEG_INSET, xmax - DESK_LEG_INSET) for y in (ymin + DESK_LEG_INSET, ymax - DESK_LEG_INSET)]
+    for i, (x, y) in enumerate(corners):
+        _box(stage, f"{parent}/Leg_{i}", (x, y, underside_z / 2), (DESK_LEG, DESK_LEG, underside_z), LEG_COLOR)
+
+
+def add_robot_mount(stage: Usd.Stage, spec: SceneSpec) -> None:
+    """The robot_base prim: a pedestal top for the fixed Franka, or the start pose of a mobile robot."""
     mount = UsdGeom.Xform.Define(stage, "/Scene/RobotMount")
     if spec.mobile:
-        # Mobile robot: the mount marks its start pose on the floor.
         sx, sy, yaw = spec.robot.start
         mount.AddTranslateOp().Set(Gf.Vec3d(sx, sy, 0.0))
         mount.AddRotateZOp().Set(math.degrees(yaw))
@@ -88,8 +103,14 @@ def build_stage(spec: SceneSpec) -> Usd.Stage:
     mount.GetPrim().SetCustomDataByKey(ROLE_KEY, ROLE_ROBOT_BASE)
     mount.GetPrim().SetCustomDataByKey(ROBOT_TYPE_KEY, spec.robot.type)
 
-    _add_bin(stage, spec, top if spec.bin.surface == "desk" else 0.0)
 
+def add_bin(stage: Usd.Stage, spec: SceneSpec) -> None:
+    _add_bin(stage, spec, spec.desk.height if spec.bin.surface == "desk" else 0.0)
+
+
+def add_cans(stage: Usd.Stage, spec: SceneSpec) -> None:
+    """Rigid cylinders standing on the desk top, translate first so trials can move them."""
+    top = spec.desk.height
     UsdGeom.Scope.Define(stage, "/Scene/Cans")
     for i, can in enumerate(spec.cans):
         cyl = UsdGeom.Cylinder.Define(stage, f"/Scene/Cans/Can_{i}")
@@ -104,6 +125,38 @@ def build_stage(spec: SceneSpec) -> Usd.Stage:
         UsdPhysics.MassAPI.Apply(prim).CreateMassAttr(can.mass)
         prim.SetCustomDataByKey(ROLE_KEY, ROLE_TARGET)
         prim.SetCustomDataByKey("task:index", i)
+
+
+def add_blocks(stage: Usd.Stage, spec: SceneSpec) -> None:
+    """Static boxes for the spec's clutter (on the desk) and obstacles (on the floor), tagged by role."""
+    for group, role, blocks, color in (
+        ("Clutter", ROLE_CLUTTER, spec.clutter, CLUTTER_COLOR),
+        ("Obstacles", ROLE_OBSTACLE, spec.obstacles, OBSTACLE_COLOR),
+    ):
+        if not blocks:
+            continue
+        UsdGeom.Scope.Define(stage, f"/Scene/{group}")
+        for i, block in enumerate(blocks):
+            center = tuple((a + b) / 2 for a, b in zip(block.min, block.max, strict=True))
+            size = tuple(b - a for a, b in zip(block.min, block.max, strict=True))
+            box = _box(stage, f"/Scene/{group}/{_prim_name(block.name, i)}", center, size, color)
+            box.GetPrim().SetCustomDataByKey(ROLE_KEY, role)
+            box.GetPrim().SetCustomDataByKey("task:name", block.name)
+
+
+def _prim_name(name: str, index: int) -> str:
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in name).strip("_") or "block"
+    return cleaned if cleaned[0].isalpha() else f"block_{index}_{cleaned}"
+
+
+def build_stage(spec: SceneSpec) -> Usd.Stage:
+    """Return an in-memory stage for the spec. Static parts are colliders; cans are rigid bodies."""
+    stage = new_stage(spec.name)
+    add_desk(stage, spec)
+    add_robot_mount(stage, spec)
+    add_bin(stage, spec)
+    add_cans(stage, spec)
+    add_blocks(stage, spec)
     return stage
 
 

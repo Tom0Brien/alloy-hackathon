@@ -27,6 +27,26 @@ uv run python -m pipeline all specs/mobile_desk_ridgeback.json --seeds 2 --jitte
 
 **Scene contract:** the scenario never assumes geometry. It finds prims tagged `task:role` = `support` (desk), `target` (cans), `goal` (bin, with `task:goal_min`/`task:goal_max` bounds) and `robot_base` (mount). A scanned desk only has to carry the same tags to be evaluated the same way.
 
+### Reconstructed scenes (`pipeline ingest`)
+
+Scenes from the image-to-scene pipeline come in as one USD file, as defined in
+[docs/scene-interface.md](docs/scene-interface.md):
+
+```bash
+uv run python -m pipeline ingest captures/workspace_proto/workspace.usda --eval --seeds 2
+```
+
+Ingest validates the file, assigns roles (labels, then the sidecar, then names) and normalises the frame (floor
+at z = 0, desk centred and axis-aligned). It adds legs, rigid cans, the robot and the bin, and writes a flattened
+scene, a derived spec and a report to `build/`. Then it publishes the scene and runs `scene_check` on Antioch,
+which drops probes and checks the scene is sound with no robot present. Only then does it evaluate the robot, so
+a broken scan is reported as a scene problem rather than a robot failure.
+
+Fixed objects on the desk (`clutter`, e.g. the prototype's laptop) are carried over, and a proxy check fails a
+run that touches them. Obstacles on the floor are routed around by the mobile robots.
+`captures/workspace_proto/` holds the reconstruction pipeline's first prototype and a sidecar that fills in what
+it lacks (desk height, cans, robot, bin).
+
 ### Mobile robots (`clear_desk_mobile`)
 
 Two robot types run the same controller:

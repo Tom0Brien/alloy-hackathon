@@ -1,0 +1,16 @@
+{
+  "name": "workspace-proto",
+  "desk_height": 0.74,
+  "roles": {
+    "/Workspace/Desktop": "support",
+    "/Workspace/LaptopBase": "clutter",
+    "/Workspace/LaptopScreen": "clutter"
+  },
+  "targets": [
+    {"class": "can", "position": [0.25, 0.75]},
+    {"class": "can", "position": [0.45, 0.9]},
+    {"class": "can", "position": [0.55, 0.5]}
+  ],
+  "robot": {"type": "franka_pedestal", "mount": [-0.15, 0.6]},
+  "bin": {"surface": "desk", "center": [0.2, 0.25], "inner_size": [0.22, 0.22]}
+}

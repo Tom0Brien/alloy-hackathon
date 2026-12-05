@@ -94,7 +94,7 @@ def test_scenario_contract_matches_pipeline():
 
     for name in [
         "ROLE_KEY", "ROLE_SUPPORT", "ROLE_TARGET", "ROLE_GOAL", "ROLE_ROBOT_BASE", "GOAL_MIN_KEY", "GOAL_MAX_KEY",
-        "ROBOT_TYPE_KEY",
+        "ROBOT_TYPE_KEY", "ROLE_CLUTTER", "ROLE_OBSTACLE",
     ]:
         assert getattr(scenario, name) == getattr(spec_module, name), name
 

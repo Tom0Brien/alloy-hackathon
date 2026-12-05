@@ -23,6 +23,8 @@ ROLE_ROBOT_BASE = "robot_base"
 GOAL_MIN_KEY = "task:goal_min"
 GOAL_MAX_KEY = "task:goal_max"
 ROBOT_TYPE_KEY = "task:robot"
+ROLE_CLUTTER = "clutter"  # fixed objects on the desk the arm must avoid (laptop, monitor, mug)
+ROLE_OBSTACLE = "obstacle"  # fixed objects on the floor a mobile base must avoid (chair, wall)
 
 ROBOT_FRANKA_PEDESTAL = "franka_pedestal"
 ROBOT_RIDGEBACK_FRANKA = "ridgeback_franka"
@@ -90,6 +92,28 @@ class Can:
 
 
 @dataclass(frozen=True)
+class Block:
+    """An axis-aligned box in the scene frame: clutter on the desk or an obstacle on the floor."""
+
+    name: str
+    min: tuple[float, float, float]
+    max: tuple[float, float, float]
+
+    def footprint_gap(self, point: tuple[float, float], radius: float = 0.0) -> float:
+        """Clearance from a circle of ``radius`` at ``point`` to this box's footprint (negative if overlapping)."""
+        dx = max(self.min[0] - point[0], 0.0, point[0] - self.max[0])
+        dy = max(self.min[1] - point[1], 0.0, point[1] - self.max[1])
+        if dx == 0.0 and dy == 0.0:
+            return -radius - min(point[0] - self.min[0], self.max[0] - point[0], point[1] - self.min[1], self.max[1] - point[1])
+        return math.hypot(dx, dy) - radius
+
+    def rect_gap(self, center: tuple[float, float], half: tuple[float, float]) -> float:
+        c = ((self.min[0] + self.max[0]) / 2, (self.min[1] + self.max[1]) / 2)
+        h = ((self.max[0] - self.min[0]) / 2, (self.max[1] - self.min[1]) / 2)
+        return _rect_gap(center, half, c, h)
+
+
+@dataclass(frozen=True)
 class SceneSpec:
     name: str
     desk: Desk
@@ -97,6 +121,8 @@ class SceneSpec:
     bin: Bin
     cans: tuple[Can, ...] = field(default_factory=tuple)
     robot: Robot = field(default_factory=Robot)
+    clutter: tuple[Block, ...] = field(default_factory=tuple)
+    obstacles: tuple[Block, ...] = field(default_factory=tuple)
 
     @property
     def mobile(self) -> bool:
@@ -144,6 +170,18 @@ class SceneSpec:
             for j, other in enumerate(self.cans[:i]):
                 if _distance(can.position, other.position) < can.radius + other.radius:
                     raise ValueError(f"cans {j} and {i} overlap")
+            for block in self.clutter:
+                if block.footprint_gap(can.position, can.radius) < 0:
+                    raise ValueError(f"can {i} overlaps clutter {block.name!r}")
+        for block in (*self.clutter, *self.obstacles):
+            if any(block.max[k] <= block.min[k] for k in range(3)):
+                raise ValueError(f"block {block.name!r} has a non-positive size")
+        if self.bin.surface == "desk":
+            for block in self.clutter:
+                if block.rect_gap(self.bin.center, bin_half) < 0:
+                    raise ValueError(f"bin overlaps clutter {block.name!r}")
+        elif any(block.rect_gap(self.bin.center, bin_half) < MOBILE_BIN_CLEARANCE_M for block in self.obstacles):
+            raise ValueError(f"floor bin must stand at least {MOBILE_BIN_CLEARANCE_M} m clear of obstacles")
         if self.mobile:
             self._validate_mobile(half_x, half_y, bin_half)
         else:
@@ -174,6 +212,9 @@ class SceneSpec:
             raise ValueError("mobile robot must start clear of the desk")
         if self.bin.surface == "floor" and _rect_gap(start, (0.0, 0.0), self.bin.center, bin_half) < radius:
             raise ValueError("mobile robot must start clear of the bin")
+        for block in self.obstacles:
+            if block.footprint_gap(start, radius) < 0:
+                raise ValueError(f"mobile robot must start clear of obstacle {block.name!r}")
         for i, can in enumerate(self.cans):
             edge = min(half_x - abs(can.position[0]), half_y - abs(can.position[1]))
             if edge > MOBILE_EDGE_REACH_M:
@@ -221,9 +262,18 @@ def _robot(data: dict | None) -> Robot:
     return Robot(type=data.get("type", ROBOT_FRANKA_PEDESTAL), start=tuple(float(v) for v in start))
 
 
-def load_spec(path: str | Path) -> SceneSpec:
-    """Load and validate a scene spec from JSON."""
-    data = json.loads(Path(path).read_text())
+def _blocks(items: list[dict] | None) -> tuple[Block, ...]:
+    blocks = []
+    for i, item in enumerate(items or []):
+        lo, hi = item["min"], item["max"]
+        if len(lo) != 3 or len(hi) != 3:
+            raise ValueError(f"block {i}: min and max must be [x, y, z]")
+        blocks.append(Block(item.get("name", f"block_{i}"), tuple(map(float, lo)), tuple(map(float, hi))))
+    return tuple(blocks)
+
+
+def spec_from_dict(data: dict) -> SceneSpec:
+    """Build and validate a spec from the JSON structure used by ``specs/*.json``."""
     spec = SceneSpec(
         name=data["name"],
         desk=Desk(size=_pair(data["desk"]["size"]), height=float(data["desk"]["height"])),
@@ -246,6 +296,41 @@ def load_spec(path: str | Path) -> SceneSpec:
             )
             for can in data["cans"]
         ),
+        clutter=_blocks(data.get("clutter")),
+        obstacles=_blocks(data.get("obstacles")),
     )
     spec.validate()
     return spec
+
+
+def load_spec(path: str | Path) -> SceneSpec:
+    """Load and validate a scene spec from JSON."""
+    return spec_from_dict(json.loads(Path(path).read_text()))
+
+
+def spec_to_dict(spec: SceneSpec) -> dict:
+    """The inverse of ``spec_from_dict`` (used by ingest to write the spec it derived)."""
+    data: dict = {
+        "name": spec.name,
+        "desk": {"size": list(spec.desk.size), "height": spec.desk.height},
+        "bin": {
+            "surface": spec.bin.surface,
+            "center": list(spec.bin.center),
+            "inner_size": list(spec.bin.inner_size),
+            "wall_height": spec.bin.wall_height,
+            "wall_thickness": spec.bin.wall_thickness,
+            "flare_deg": spec.bin.flare_deg,
+        },
+        "cans": [
+            {"position": list(c.position), "radius": c.radius, "height": c.height, "mass": c.mass} for c in spec.cans
+        ],
+        "clutter": [{"name": b.name, "min": list(b.min), "max": list(b.max)} for b in spec.clutter],
+        "obstacles": [{"name": b.name, "min": list(b.min), "max": list(b.max)} for b in spec.obstacles],
+    }
+    if spec.mobile:
+        data["robot"] = {"type": spec.robot.type, "start": list(spec.robot.start)}
+    else:
+        data["robot_mount"] = {"position": list(spec.mount.position), "pedestal_size": spec.mount.pedestal_size}
+        if spec.mount.height is not None:
+            data["robot_mount"]["height"] = spec.mount.height
+    return data

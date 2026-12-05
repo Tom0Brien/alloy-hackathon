@@ -1,8 +1,10 @@
 # Scene interface: reconstructed desk → evaluation
 
-**Status:** draft for agreement between the reconstruction pipeline and the evaluation pipeline. Revised after
-reviewing the reconstruction pipeline's first output, `workspace.usda` (see [Prototype review](#prototype-review-workspaceusda)).
-`pipeline ingest` is not implemented yet; everything from "Evaluate" onwards already exists.
+**Status:** draft for agreement between the reconstruction pipeline and the evaluation pipeline, revised after
+reviewing its first output, `workspace.usda` (see [Prototype review](#prototype-review-workspaceusda)).
+The evaluation side is implemented: `pipeline ingest` (`pipeline/ingest.py`), the `scene_check` scenario, and
+`clutter` / `obstacle` support in both robot scenarios. The prototype runs end to end from
+`captures/workspace_proto/` with its sidecar.
 
 ## Who owns what
 
@@ -141,11 +143,19 @@ USD fills them in. Values in the USD take priority.
 Positions are in the capture's frame. `robot` and `bin` use the same fields as `specs/*.json`, and are where the
 evaluation, not the capture, decides the task.
 
-## What `pipeline ingest` will do
+## What `pipeline ingest` does
 
 ```
-uv run python -m pipeline ingest desk-07.usda [--sidecar desk-07.ingest.json] [--robot compact_franka] [--push] [--eval --seeds 3]
+uv run python -m pipeline ingest desk-07.usda                     # validate + build; report in build/<name>.ingest.json
+uv run python -m pipeline ingest desk-07.usda --check             # + publish and run scene_check
+uv run python -m pipeline ingest desk-07.usda --eval --seeds 3    # + evaluate the robot if the scene is sound
+    [--sidecar desk-07.ingest.json]   # default: <capture>.ingest.json next to the capture, if present
+    [--robot compact_franka]          # default: the sidecar's robot.type, else franka_pedestal
 ```
+
+Exit codes: 0 success, 1 scene check or evaluation failed, 2 capture rejected (the message names the prim or
+field). Outputs in `build/`: `<name>.usda` (flattened, self-contained), `<name>.spec.json` (the derived task in
+`specs/*.json` format) and `<name>.ingest.json` (roles and their sources, the normalising transform, sizes, warnings).
 
 1. **Validate.** Check the file-level requirements, then assign roles: from `semantic:role`, else the sidecar's
    `roles`, else a name heuristic (`desk|desktop|table` → support, anything else resting on it → clutter, with a
@@ -159,8 +169,10 @@ uv run python -m pipeline ingest desk-07.usda [--sidecar desk-07.ingest.json] [-
    - Add a floor if missing, and legs under a floating desktop.
    - Make each target a rigid body with mass, converting a matrix transform to translate/orient/scale.
    - Turn off physics on anything labelled `visual`.
-4. **Place the goal and robot** if neither the USD nor the sidecar does. A bin goes on a free spot at least
-   25 cm from the desk and obstacles; the robot start goes inside `floor_bounds`.
+4. **Place the goal and robot** if neither the USD nor the sidecar does. A pedestal goes beside the desk's −X
+   edge with a desk bin at the nearest clear spot within reach. A mobile robot's start and a floor bin go at the
+   nearest free floor spots to default positions: clear of the desk, obstacles and each other, and inside
+   `floor_bounds` when given.
 5. **Tag the task contract.** The same tags `pipeline/build_scene.py` writes today:
    - `task:role` = `support`, `target` (plus `task:index`), `goal` (plus `task:goal_min`/`task:goal_max`),
      `robot_base` (plus `task:robot`)
@@ -217,19 +229,26 @@ other, static box colliders fitted to objects. Boxes are exactly what we need fo
 Until 1–4 arrive, the sidecar above makes the prototype usable as-is: it supplies the desk height, the role
 mapping, three cans, a pedestal Franka and a desk bin.
 
-## Changes needed on our side
+## Evaluation-side support
 
-- `pipeline ingest`, the schema checks and the sidecar (new).
+Implemented:
+
+- `pipeline ingest`, the file checks, role assignment, frame normalisation, class size priors, and the sidecar.
 - `clutter` role:
   - `discover()` collects clutter boxes;
-  - both scenarios carry cans above the tallest clutter plus a margin;
-  - a proxy check fails a run if a carried can or the hand enters a clutter box, which covers the README's
-    original "zero laptop contact" criterion.
-- `obstacle` role: `discover()` collects them, and `clear_desk_mobile` routes around them (today it avoids only
-  the desk and bin).
-- `discover()` should take the desk rectangle from the support collision box, not the bounding box of
-  everything under the support prim, so a scan's stray geometry can't widen it.
-- `scene_check` scenario (above).
+  - both scenarios carry cans 5 cm above the tallest clutter;
+  - the desk-mounted Franka lowers into the bin only once over it;
+  - a "no clutter contact (proxy)" check fails a run if the hand, fingertips or a can enters a clutter box. This
+    is the README's original "zero laptop contact" criterion.
+- `obstacle` role: `clear_desk_mobile` routes around obstacles and reports the base's closest approach to them.
+- `scene_check` scenario, run by `ingest --check` / `--eval` and by `python -m pipeline check <spec>`.
+
+Not yet:
+
+- A captured bin (`semantic:role = goal`) is not used; ingest places its own and says so.
+- Targets are rigid stand-ins (cylinders); a segmented visual for each target is not attached yet.
+- `discover()` takes the desk rectangle from the support prim's bounding box, so a labelled support with stray
+  geometry would widen it. Label only the desktop (and legs) as support.
 
 ## To agree with the reconstruction pipeline
 

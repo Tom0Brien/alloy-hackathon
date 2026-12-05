@@ -1,0 +1,507 @@
+"""Turn a reconstruction pipeline's scene USD into an evaluation scene (see docs/scene-interface.md).
+
+    ingest_capture("captures/workspace_proto/workspace.usda")   # sidecar picked up from <stem>.ingest.json
+
+Steps: validate the file, assign a role to every object (labels > sidecar > names), normalise the frame
+(floor at z = 0, desk centred at the origin with edges along X/Y), complete the physics (legs, rigid cans),
+add the robot mount and bin, tag the task contract, validate the derived spec, and write a flattened,
+self-contained USD plus an ingest report.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pxr import Gf, Usd, UsdGeom, UsdPhysics
+
+from pipeline import build_scene
+from pipeline.spec import (
+    MOBILE_RADIUS_M,
+    ROBOT_FRANKA_PEDESTAL,
+    ROLE_CLUTTER,
+    ROLE_KEY,
+    ROLE_OBSTACLE,
+    ROLE_SUPPORT,
+    SCENARIO_FOR_ROBOT,
+    Block,
+    SceneSpec,
+    spec_from_dict,
+    spec_to_dict,
+)
+
+CAPTURE_SCHEMA = "desk-eval/scene@1"
+SEMANTIC_ROLE = "semantic:role"
+SEMANTIC_CLASS = "semantic:class"
+SEMANTIC_CONFIDENCE = "semantic:confidence"
+CAPTURE_ROLES = ("support", "target", "clutter", "obstacle", "goal", "visual", "floor")
+
+# Name heuristics, used only when a prim has no semantic:role and the sidecar does not map it.
+NAME_HINTS = (
+    ("support", r"desk|table|worktop|bench"),
+    ("floor", r"floor|ground"),
+    ("target", r"\bcan\b|^can|_can|soda|redbull|bottle"),
+    ("goal", r"\bbin\b|^bin|trash|waste|recycl"),
+)
+# Plausible sizes (sorted horizontal dims, height) per class; a mismatch is a warning, not an error.
+CLASS_PRIORS = {
+    "laptop": {"footprint": ((0.24, 0.42), (0.16, 0.30))},
+    "can": {"diameter": (0.04, 0.09), "height": (0.07, 0.25)},
+}
+DESK_HEIGHT_RANGE = (0.30, 1.10)
+DEFAULT_CAN = {"radius": 0.0265, "height": 0.135, "mass": 0.015}
+
+
+class IngestError(ValueError):
+    """The capture cannot be turned into an evaluation scene; the message names the prim or field."""
+
+
+@dataclass
+class Item:
+    """One object in the capture: a labelled prim (and its subtree) with a role."""
+
+    path: str
+    role: str
+    cls: str
+    source: str  # semantic | sidecar | name | default
+    confidence: float | None = None
+    corners: list[Gf.Vec3d] = field(default_factory=list)  # capture frame
+    yaw_deg: float = 0.0
+
+
+@dataclass
+class IngestResult:
+    name: str
+    usd_path: Path
+    version: str
+    spec: SceneSpec
+    report_path: Path
+    warnings: list[str]
+
+    @property
+    def scenario(self) -> str:
+        return self.spec.scenario
+
+
+def _box_corners(cache: UsdGeom.BBoxCache, prim: Usd.Prim) -> list[Gf.Vec3d]:
+    bbox = cache.ComputeWorldBound(prim)
+    rng, matrix = bbox.GetRange(), bbox.GetMatrix()
+    if rng.IsEmpty():
+        return []
+    lo, hi = rng.GetMin(), rng.GetMax()
+    return [matrix.Transform(Gf.Vec3d(x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+
+
+def _yaw_of(prim: Usd.Prim) -> float:
+    """Yaw (deg) of the prim's local X axis in the capture frame, folded into [-45, 45)."""
+    m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()) if prim.IsA(UsdGeom.Xformable) else Gf.Matrix4d(1)
+    yaw = math.degrees(math.atan2(m[0][1], m[0][0]))
+    return (yaw + 45.0) % 90.0 - 45.0
+
+
+def _label(prim: Usd.Prim, key: str):
+    value = prim.GetCustomDataByKey(key)
+    return value if value not in (None, "") else None
+
+
+def check_file(stage: Usd.Stage, path: Path) -> list[str]:
+    """File-level requirements; returns warnings and raises IngestError for blockers."""
+    warnings = []
+    if not stage.GetDefaultPrim():
+        raise IngestError(f"{path}: no defaultPrim")
+    if UsdGeom.GetStageUpAxis(stage) != UsdGeom.Tokens.z:
+        raise IngestError(f"{path}: upAxis is {UsdGeom.GetStageUpAxis(stage)}, expected Z")
+    if abs(UsdGeom.GetStageMetersPerUnit(stage) - 1.0) > 1e-9:
+        raise IngestError(f"{path}: metersPerUnit is {UsdGeom.GetStageMetersPerUnit(stage)}, expected 1")
+    for dep in stage.GetRootLayer().GetCompositionAssetDependencies():
+        if Path(dep).is_absolute() or "://" in dep:
+            raise IngestError(f"{path}: references {dep!r}; use paths relative to the scene file")
+    root = stage.GetDefaultPrim()
+    schema = _label(root, "desk_eval:schema")
+    if schema is None:
+        warnings.append(f"no desk_eval:schema on {root.GetPath()} (expected {CAPTURE_SCHEMA!r})")
+    elif schema != CAPTURE_SCHEMA:
+        raise IngestError(f"schema {schema!r} is not supported (expected {CAPTURE_SCHEMA!r})")
+    for key in ("capture:id", "capture:tool", "capture:time"):
+        if _label(root, key) is None:
+            warnings.append(f"no {key} on {root.GetPath()}: results cannot be traced back to the scan")
+    return warnings
+
+
+def assign_roles(stage: Usd.Stage, sidecar_roles: dict[str, str]) -> tuple[list[Item], list[str]]:
+    """One Item per labelled prim (its subtree included) or per unlabelled leaf gprim."""
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.proxy])
+    items, warnings = [], []
+    it = iter(Usd.PrimRange(stage.GetDefaultPrim()))
+    for prim in it:
+        if prim == stage.GetDefaultPrim():
+            continue
+        path = str(prim.GetPath())
+        role, source = _label(prim, SEMANTIC_ROLE), "semantic"
+        if role is None and path in sidecar_roles:
+            role, source = sidecar_roles[path], "sidecar"
+        if role is None and not prim.IsA(UsdGeom.Gprim):
+            continue  # an unlabelled group: look at its children
+        if role is None:
+            name = prim.GetName().lower()
+            role = next((r for r, pattern in NAME_HINTS if re.search(pattern, name)), None)
+            source = "name" if role else "default"
+        if role is not None and role not in CAPTURE_ROLES:
+            raise IngestError(f"{path}: semantic:role {role!r} is not one of {CAPTURE_ROLES}")
+        cls = _label(prim, SEMANTIC_CLASS) or re.sub(r"(base|screen|top|lid|body)$", "", prim.GetName().lower()) or prim.GetName().lower()
+        items.append(
+            Item(path, role or "", str(cls), source, _label(prim, SEMANTIC_CONFIDENCE), _box_corners(cache, prim), _yaw_of(prim))
+        )
+        it.PruneChildren()
+    return items, warnings
+
+
+def _aabb(points) -> tuple[list[float], list[float]]:
+    xs, ys, zs = zip(*[(p[0], p[1], p[2]) for p in points], strict=True)
+    return [min(xs), min(ys), min(zs)], [max(xs), max(ys), max(zs)]
+
+
+def ingest_capture(
+    capture: str | Path,
+    sidecar: str | Path | None = None,
+    robot: str | None = None,
+    out_dir: str | Path = "build",
+    name: str | None = None,
+) -> IngestResult:
+    capture = Path(capture).resolve()
+    if sidecar is None and capture.with_suffix(".ingest.json").exists():
+        sidecar = capture.with_suffix(".ingest.json")
+    side = json.loads(Path(sidecar).read_text()) if sidecar else {}
+    stage = Usd.Stage.Open(str(capture))
+    if stage is None:
+        raise IngestError(f"{capture}: cannot open as USD")
+    warnings = check_file(stage, capture)
+    items, role_warnings = assign_roles(stage, side.get("roles", {}))
+    warnings += role_warnings
+
+    supports = [i for i in items if i.role == "support"]
+    if len(supports) != 1:
+        found = [i.path for i in supports]
+        raise IngestError(f"expected exactly one support (desk), found {found}; label it semantic:role = 'support'")
+    desk = supports[0]
+    top_z = max(p[2] for p in desk.corners)
+
+    # Floor: sidecar desk_height > capture metadata > a floor prim > assume z = 0 for a tall desk.
+    floor_items = [i for i in items if i.role == "floor"]
+    root = stage.GetDefaultPrim()
+    if "desk_height" in side:
+        floor_z, floor_source = top_z - float(side["desk_height"]), "sidecar desk_height"
+    elif _label(root, "desk_eval:floor_z") is not None:
+        floor_z, floor_source = float(_label(root, "desk_eval:floor_z")), "desk_eval:floor_z"
+    elif floor_items:
+        floor_z, floor_source = max(max(p[2] for p in i.corners) for i in floor_items), f"floor prim {floor_items[0].path}"
+    elif top_z >= DESK_HEIGHT_RANGE[0]:
+        floor_z, floor_source = 0.0, "assumed z = 0"
+        warnings.append("no floor given; assuming the floor is at z = 0")
+    else:
+        raise IngestError(
+            f"desk top is at z = {top_z:.3f} and no floor is given: put the floor at z = 0, "
+            "add desk_eval:floor_z, or give desk_height in the sidecar"
+        )
+    desk_height = top_z - floor_z
+    if not DESK_HEIGHT_RANGE[0] <= desk_height <= DESK_HEIGHT_RANGE[1]:
+        raise IngestError(f"desk height {desk_height:.3f} m is outside {DESK_HEIGHT_RANGE}")
+
+    # Normalise: rotate the desk's edges onto X/Y about its centre, centre it, floor to z = 0.
+    yaw = desk.yaw_deg
+    to_desk = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), -yaw))
+    rotated = [to_desk.Transform(p) for p in desk.corners]
+    lo, hi = _aabb(rotated)
+    centre_rot = Gf.Vec3d((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, 0)
+    centre = to_desk.GetInverse().Transform(centre_rot)
+    capture_to_scene = (
+        Gf.Matrix4d().SetTranslate(Gf.Vec3d(-centre[0], -centre[1], 0))
+        * Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), -yaw))
+        * Gf.Matrix4d().SetTranslate(Gf.Vec3d(0, 0, -floor_z))
+    )
+
+    def to_scene_xy(xy) -> tuple[float, float]:
+        p = capture_to_scene.Transform(Gf.Vec3d(float(xy[0]), float(xy[1]), top_z))
+        return round(p[0], 4), round(p[1], 4)
+
+    desk_size = (round(hi[0] - lo[0], 4), round(hi[1] - lo[1], 4))
+    half_x, half_y = desk_size[0] / 2, desk_size[1] / 2
+
+    # Roles in the normalised frame; unlabelled objects on the desk are clutter, on the floor obstacles.
+    entries, clutter, obstacles, targets = [], [], [], []
+    for item in items:
+        if not item.corners:
+            warnings.append(f"{item.path}: has no geometry; ignored")
+            continue
+        box_lo, box_hi = _aabb([capture_to_scene.Transform(p) for p in item.corners])
+        if item.role not in ("support", "floor", "visual"):
+            if item.role == "":
+                on_desk = box_lo[2] >= desk_height - 0.02 and abs((box_lo[0] + box_hi[0]) / 2) <= half_x and abs((box_lo[1] + box_hi[1]) / 2) <= half_y
+                item.role = ROLE_CLUTTER if on_desk else ROLE_OBSTACLE
+                warnings.append(f"{item.path}: no role label; treated as {item.role} from its position")
+            block = Block(item.cls or Path(item.path).name, tuple(round(v, 4) for v in box_lo), tuple(round(v, 4) for v in box_hi))
+            if item.role == ROLE_CLUTTER:
+                clutter.append((item, block))
+            elif item.role == ROLE_OBSTACLE:
+                obstacles.append((item, block))
+            elif item.role == "target":
+                targets.append((item, block))
+            elif item.role == "goal":
+                warnings.append(f"{item.path}: a captured bin is not used yet; the evaluation places its own")
+        entries.append(
+            {
+                "path": item.path,
+                "role": item.role,
+                "class": item.cls,
+                "source": item.source,
+                "confidence": item.confidence,
+                "min_m": [round(v, 4) for v in box_lo],
+                "max_m": [round(v, 4) for v in box_hi],
+            }
+        )
+    warnings += _prior_warnings(entries)
+
+    # Targets: captured ones become rigid stand-ins; the sidecar can add more (capture frame XY).
+    cans = []
+    for item, block in targets:
+        sx, sy, sz = (block.max[k] - block.min[k] for k in range(3))
+        if item.cls not in ("can", "bottle", "cup", ""):
+            warnings.append(f"{item.path}: class {item.cls!r} is modelled as a cylinder")
+        cans.append(
+            {
+                "position": [round((block.min[0] + block.max[0]) / 2, 4), round((block.min[1] + block.max[1]) / 2, 4)],
+                "radius": round((sx + sy) / 4, 4),
+                "height": round(sz, 4),
+                "mass": DEFAULT_CAN["mass"],
+                "from": item.path,
+            }
+        )
+    for can in side.get("targets", []):
+        cans.append(
+            {
+                "position": list(to_scene_xy(can["position"])),
+                "radius": float(can.get("radius", DEFAULT_CAN["radius"])),
+                "height": float(can.get("height", DEFAULT_CAN["height"])),
+                "mass": float(can.get("mass", DEFAULT_CAN["mass"])),
+                "from": "sidecar",
+            }
+        )
+    if not cans:
+        raise IngestError("no targets: label each movable object semantic:role = 'target', or list them in the sidecar")
+
+    robot_type = robot or side.get("robot", {}).get("type") or ROBOT_FRANKA_PEDESTAL
+    if robot_type not in SCENARIO_FOR_ROBOT:
+        raise IngestError(f"unknown robot type {robot_type!r}; choose from {sorted(SCENARIO_FOR_ROBOT)}")
+    spec_dict = {
+        "name": name or side.get("name") or _slug(capture.stem),
+        "desk": {"size": list(desk_size), "height": round(desk_height, 4)},
+        "cans": [{k: v for k, v in c.items() if k != "from"} for c in cans],
+        "clutter": [{"name": b.name, "min": list(b.min), "max": list(b.max)} for _, b in clutter],
+        "obstacles": [{"name": b.name, "min": list(b.min), "max": list(b.max)} for _, b in obstacles],
+    }
+    bounds = _label(root, "floor_bounds")
+    floor_bounds = [to_scene_xy(pt) for pt in bounds] if bounds else None
+    _place_robot_and_bin(spec_dict, side, robot_type, to_scene_xy, half_x, half_y, floor_bounds)
+    try:
+        spec = spec_from_dict(spec_dict)
+    except ValueError as exc:
+        raise IngestError(f"derived task is not a fair test: {exc}") from exc
+
+    # Build: reference the capture under a normalising transform, tag it, add our parts, flatten.
+    out = build_scene.new_stage(spec.name)
+    cap = out.DefinePrim("/Scene/Capture", "Xform")
+    cap.GetReferences().AddReference(str(capture))
+    UsdGeom.Xformable(cap).AddTransformOp().Set(capture_to_scene)
+    cap_root = str(stage.GetDefaultPrim().GetPath())
+
+    def scene_path(path: str) -> str:
+        return "/Scene/Capture" + path[len(cap_root):]
+
+    out.GetPrimAtPath(scene_path(desk.path)).SetCustomDataByKey(ROLE_KEY, ROLE_SUPPORT)
+    for role, group in ((ROLE_CLUTTER, clutter), (ROLE_OBSTACLE, obstacles)):
+        for item, block in group:
+            prim = out.GetPrimAtPath(scene_path(item.path))
+            prim.SetCustomDataByKey(ROLE_KEY, role)
+            prim.SetCustomDataByKey("task:name", block.name)
+    for item, _ in targets:
+        out.GetPrimAtPath(scene_path(item.path)).SetActive(False)  # replaced by a rigid stand-in
+    for item in items:
+        if item.role in ("visual", "goal"):
+            for prim in Usd.PrimRange(out.GetPrimAtPath(scene_path(item.path))):
+                for api in (UsdPhysics.CollisionAPI, UsdPhysics.RigidBodyAPI, UsdPhysics.MassAPI):
+                    if prim.HasAPI(api):
+                        prim.RemoveAPI(api)
+            if item.role == "goal":
+                out.GetPrimAtPath(scene_path(item.path)).SetActive(False)
+    support_bottom = min(capture_to_scene.Transform(p)[2] for p in desk.corners)
+    if support_bottom > 0.05:  # a floating desktop: give it legs
+        build_scene.add_desk_legs(out, "/Scene/DeskLegs", (-half_x, -half_y, half_x, half_y), support_bottom)
+        warnings.append(f"desk has no legs in the capture; added legs under its {support_bottom:.2f} m underside")
+    build_scene.add_robot_mount(out, spec)
+    build_scene.add_bin(out, spec)
+    build_scene.add_cans(out, spec)
+    meta = {k: _label(root, k) for k in ("capture:id", "capture:tool", "capture:time", "desk_eval:schema")}
+    out.GetPrimAtPath("/Scene").SetCustomDataByKey("task:capture", {k: str(v) for k, v in meta.items() if v is not None})
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    usd_path = out_dir / f"{spec.name}.usda"
+    usd_path.write_text(out.Flatten().ExportToString())
+    version = build_scene.scene_version(usd_path)
+    report = {
+        "capture": str(capture),
+        "sidecar": str(sidecar) if sidecar else None,
+        "capture_metadata": meta,
+        "scale_check": _scale_check(root),
+        "frame": {"desk_yaw_deg": round(yaw, 3), "desk_centre_capture_m": [round(centre[0], 4), round(centre[1], 4)], "floor_z_capture_m": round(floor_z, 4), "floor_from": floor_source},
+        "objects": entries,
+        "cans": cans,
+        "warnings": warnings,
+        "scene_usd": str(usd_path),
+        "version": version,
+        "scenario": spec.scenario,
+        "spec": spec_to_dict(spec),
+    }
+    report_path = out_dir / f"{spec.name}.ingest.json"
+    report_path.write_text(json.dumps(report, indent=2))
+    (out_dir / f"{spec.name}.spec.json").write_text(json.dumps(spec_to_dict(spec), indent=2))
+    return IngestResult(spec.name, usd_path, version, spec, report_path, warnings)
+
+
+def _place_robot_and_bin(spec_dict, side, robot_type, to_scene_xy, half_x, half_y, floor_bounds=None) -> None:
+    """Robot and bin from the sidecar (capture-frame XY), else the nearest free floor spots to sensible defaults."""
+    side_robot, side_bin = side.get("robot", {}), side.get("bin")
+    mobile = robot_type in MOBILE_RADIUS_M
+    desk = ((0.0, 0.0), (half_x, half_y))
+    keepouts = [desk] + [
+        (((o["min"][0] + o["max"][0]) / 2, (o["min"][1] + o["max"][1]) / 2), ((o["max"][0] - o["min"][0]) / 2, (o["max"][1] - o["min"][1]) / 2))
+        for o in spec_dict["obstacles"]
+    ]
+    if mobile:
+        radius = MOBILE_RADIUS_M[robot_type]
+        if "start" in side_robot:
+            sx, sy = to_scene_xy(side_robot["start"][:2])
+            start = [sx, sy, float(side_robot["start"][2]) if len(side_robot["start"]) > 2 else 0.0]
+        else:
+            sx, sy = _free_spot((-(half_x + 0.9), -(half_y + 0.7)), (radius, radius), radius * 0.2 + 0.05, keepouts, floor_bounds)
+            start = [sx, sy, 0.0]
+        spec_dict["robot"] = {"type": robot_type, "start": start}
+        keepouts.append(((start[0], start[1]), (radius, radius)))
+    else:
+        mount = list(to_scene_xy(side_robot["mount"])) if "mount" in side_robot else [round(-(half_x + 0.15), 3), 0.0]
+        spec_dict["robot_mount"] = {"position": mount}
+    if side_bin:
+        bin_dict = dict(side_bin)
+        bin_dict["center"] = list(to_scene_xy(side_bin["center"]))
+        bin_dict.setdefault("inner_size", [0.3, 0.3] if bin_dict.get("surface") == "floor" else [0.22, 0.22])
+    elif mobile:
+        bin_half = 0.15 + 0.01 + 0.3 * math.tan(math.radians(4))
+        centre = _free_spot((half_x + 0.6, -(half_y + 0.45)), (bin_half, bin_half), 0.3, keepouts, floor_bounds)
+        bin_dict = {"surface": "floor", "center": list(centre), "inner_size": [0.3, 0.3], "wall_height": 0.3, "wall_thickness": 0.01, "flare_deg": 4}
+    else:
+        bin_dict = _desk_bin_spot(spec_dict, half_x, half_y)
+    spec_dict["bin"] = bin_dict
+
+
+def _free_spot(preferred, half, clearance, keepouts, floor_bounds=None, step=0.05, span=3.0) -> tuple[float, float]:
+    """The grid point nearest ``preferred`` whose box (half extents) clears every keep-out by ``clearance``."""
+    from pipeline.spec import _rect_gap
+
+    best = None
+    n = int(span / step)
+    for i in range(-n, n + 1):
+        for j in range(-n, n + 1):
+            x, y = preferred[0] + i * step, preferred[1] + j * step
+            if any(_rect_gap((x, y), half, c, h) < clearance for c, h in keepouts):
+                continue
+            if floor_bounds and not all(_in_polygon((x + sx * half[0], y + sy * half[1]), floor_bounds) for sx in (-1, 1) for sy in (-1, 1)):
+                continue
+            d = math.dist((x, y), preferred)
+            if best is None or d < best[0]:
+                best = (d, (round(x, 3), round(y, 3)))
+    if best is None:
+        raise IngestError(f"no free floor spot near {preferred}; give robot.start / bin.center in the sidecar")
+    return best[1]
+
+
+def _in_polygon(point, polygon) -> bool:
+    x, y = point
+    inside = False
+    for (x1, y1), (x2, y2) in zip(polygon, polygon[1:] + polygon[:1], strict=True):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+def _desk_bin_spot(spec_dict, half_x, half_y) -> dict:
+    """The clear desk spot nearest the pedestal that fits a 22 cm bin."""
+    inner, outer = 0.22, 0.131
+    mount = spec_dict["robot_mount"]["position"]
+    clutter = [Block(c["name"], tuple(c["min"]), tuple(c["max"])) for c in spec_dict["clutter"]]
+    best = None
+    steps = [i * 0.025 for i in range(-40, 41)]
+    for x in steps:
+        for y in steps:
+            if abs(x) > half_x - outer - 0.01 or abs(y) > half_y - outer - 0.01:
+                continue
+            reach = math.dist((x, y), mount)
+            if not 0.3 <= reach <= 0.7:
+                continue
+            if any(b.rect_gap((x, y), (outer, outer)) < 0.03 for b in clutter):
+                continue
+            if any(max(abs(c["position"][0] - x), abs(c["position"][1] - y)) - outer < c["radius"] + 0.03 for c in spec_dict["cans"]):
+                continue
+            if best is None or reach < best[0]:
+                best = (reach, (round(x, 3), round(y, 3)))
+    if best is None:
+        raise IngestError("no clear spot on the desk for the bin; give bin.center in the sidecar")
+    return {"surface": "desk", "center": list(best[1]), "inner_size": [inner, inner]}
+
+
+def _prior_warnings(entries: list[dict]) -> list[str]:
+    warnings = []
+    by_class: dict[str, list[dict]] = {}
+    for e in entries:
+        by_class.setdefault(e["class"], []).append(e)
+    for cls, group in by_class.items():
+        prior = CLASS_PRIORS.get(cls)
+        if not prior:
+            continue
+        if cls != "can":  # parts of one object (laptop base + screen) are checked as their union
+            union = {
+                "path": " + ".join(e["path"] for e in group),
+                "min_m": [min(e["min_m"][k] for e in group) for k in range(3)],
+                "max_m": [max(e["max_m"][k] for e in group) for k in range(3)],
+            }
+            group = [union]
+        for e in group:
+            size = [e["max_m"][k] - e["min_m"][k] for k in range(3)]
+            horizontal = sorted(size[:2], reverse=True)
+            if "footprint" in prior:
+                for dim, (lo, hi), label in zip(horizontal, prior["footprint"], ("long", "short"), strict=True):
+                    if not lo <= dim <= hi:
+                        warnings.append(f"{e['path']}: {cls} {label} side {dim:.3f} m is outside {lo}–{hi} m (fit or scale?)")
+            if "diameter" in prior and not prior["diameter"][0] <= horizontal[0] <= prior["diameter"][1]:
+                warnings.append(f"{e['path']}: {cls} diameter {horizontal[0]:.3f} m looks implausible")
+            if "height" in prior and not prior["height"][0] <= size[2] <= prior["height"][1]:
+                warnings.append(f"{e['path']}: {cls} height {size[2]:.3f} m looks implausible")
+    return warnings
+
+
+def _scale_check(root: Usd.Prim) -> dict | None:
+    check = _label(root, "scale_check")
+    if not check:
+        return None
+    true_m, measured_m = float(check.get("true_m", 0)), float(check.get("measured_m", 0))
+    error = (measured_m - true_m) / true_m if true_m else None
+    return {"reference": check.get("reference"), "true_m": true_m, "measured_m": measured_m, "error": round(error, 4) if error is not None else None}
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-") or "capture"
+
+
+__all__ = ["IngestError", "IngestResult", "ingest_capture"]
