@@ -1,8 +1,36 @@
 # Stress-testing robot policies in a captured workspace
 
-Our Alloy Robotics hackathon project turns photos of a real workstation into repeatable tests of a robot policy. Our first task is for an SO-101 arm to move a cube into a tray on a desk with an open laptop. We want to know how often the robot succeeds, which layouts expose failures, and whether the test set actually exercises difficult cases.
+Our Alloy Robotics hackathon project turns photos of a real workstation into repeatable tests of a robot policy. Our first task is for a Franka Panda arm to clear empty drink cans off a desk into a bin. We picked the Franka over the SO-101 because Isaac Sim 6.0.1 ships a working Franka IK and gripper controller. We want to know how often the robot succeeds, which layouts expose failures, and whether the test set actually exercises difficult cases.
 
-**Status** — Implementation plan. The checkboxes below describe work to be completed. We have no measured success rate yet.
+**Status** — The scene → Antioch evaluation pipeline runs end to end on a hand-authored desk scene (see [Run the pipeline](#run-the-pipeline)). Photo capture, layout variations and policy training below are still to do. We have no measured success rate yet.
+
+## Run the pipeline
+
+```bash
+uv sync
+uv run python scripts/setup_project.py   # once per checkout: unique antioch.yaml
+uv run antioch auth login                 # once; then `uv run antioch setup`
+uv run python -m pipeline all specs/simple_desk.json --seeds 3 --jitter 0.02
+```
+
+| Stage | Code | What it does |
+| --- | --- | --- |
+| Scene spec | `specs/*.json`, `pipeline/spec.py` | Desk, robot mount, bin and cans in metres; rejects layouts that are off the desk, overlapping or out of reach |
+| Scene USD | `pipeline/build_scene.py` | Writes `build/<name>.usda`: static desk and bin colliders, rigid cans with mass, and `task:role` tags |
+| Publish | `python -m pipeline push` | `desk-eval/<name>` in the Alloy asset library, versioned by content hash so republishing is a no-op |
+| Evaluate | `sim/clear_desk.py` | One Antioch run per seed: the Franka picks each can into the bin; per-can checks and failure reasons (`not_lifted`, `dropped`, `tipped`, `fell_off`, `missed_bin`) |
+| Report | `python -m pipeline eval` | Prints a per-run table and writes `outputs/<invocation>/summary.json` with the downloaded artifacts (trajectory, final images) |
+
+**Scene contract:** the scenario never assumes geometry. It finds prims tagged `task:role` = `support` (desk), `target` (cans), `goal` (bin, with `task:goal_min`/`task:goal_max` bounds) and `robot_base` (mount). A scanned desk only has to carry the same tags to be evaluated the same way.
+
+**Mocked for now:** the robot reads can poses directly from the simulator (no camera perception yet), and the desk scene is hand-authored rather than reconstructed from photos.
+
+`sim/franka_probe.py` checks NVIDIA's stock Franka pick-and-place on Antioch; it passed on Isaac 6.0.1 (cube placed 1.7 cm from target).
+
+## AI tools used
+
+- Claude Code (Claude Opus 5.5): pipeline, scenario and test code, and planning.
+- OpenAI Codex: earlier README drafting.
 
 ## Pipeline
 
