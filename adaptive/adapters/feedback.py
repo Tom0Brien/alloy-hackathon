@@ -31,12 +31,14 @@ def normalise_feedback(raw):
             elif outcome in {"passed", "failed"} and type(count) is int and type(total) is int and 0 <= count <= total and total > 0:
                 gap_violation = any(type(metrics.get(k)) in (float, int) and metrics[k] < 0 for k in
                                     ("min_base_desk_gap_m", "min_base_obstacle_gap_m"))
-                task_failed = count < total or bool(metrics.get("clutter_contacts")) or gap_violation
+                task_failed = count < total or bool(metrics.get("clutter_contacts")) or bool(metrics.get("route_failures")) or gap_violation
                 if (outcome == "failed") == task_failed:
                     status, success = "completed", not task_failed
             if status != "error" and (metrics.get("environment_valid") is False or run.get("status") == "invalid_environment"):
                 status, success = "invalid_environment", None
             if status == "completed" and metrics.get("xy_jitter_m", 0) != 0:
+                status, success = "unmatched_layout", None
+            if status == "completed" and run.get("layout_check", {}).get("verified") is False:
                 status, success = "unmatched_layout", None
             records.append(dict(environment_id=run.get("environment_id", raw.get("environment_id")),
                                 policy_version=run.get("policy_version", raw.get("policy_version")),

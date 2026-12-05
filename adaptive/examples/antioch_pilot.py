@@ -8,6 +8,20 @@ import sys
 from pathlib import Path
 
 
+def runtime_layout(metrics, asset, version, spec):
+    """Compare reported starts (after simulator settling) with the bound scene in metres."""
+    expected = [[*c.position, spec.desk.height + c.height / 2] for c in spec.cans]
+    records = metrics.get("cans") or []
+    measured = {r.get("can"): r.get("start_m") for r in records if isinstance(r, dict)}
+    starts = [measured.get(i) for i in range(len(expected))]
+    valid = (metrics.get("scene_asset") == asset and metrics.get("scene_version") == version
+             and metrics.get("xy_jitter_m") == 0 and len(records) == len(expected)
+             and all(isinstance(p, list) and len(p) == 3 and
+                     all(type(x) in (float, int) and math.isfinite(x) for x in p)
+                     and math.dist(p, q) <= 0.002 for p, q in zip(starts, expected)))
+    return dict(verified=valid, tolerance_m=0.002, expected_start_m=expected, observed_start_m=starts)
+
+
 def check_stage(usd, spec):
     from pxr import Usd, UsdGeom, UsdPhysics, UsdUtils
     layers, assets, missing = UsdUtils.ComputeAllDependencies(str(usd))
@@ -35,6 +49,19 @@ def check_stage(usd, spec):
     if [p.GetCustomDataByKey("task:index") for p in targets] != list(range(len(spec.cans))):
         raise ValueError(f"{usd.name}: target index mismatch")
     cache = UsdGeom.XformCache()
+    mount = cache.GetLocalToWorldTransform(roles["robot_base"][0])
+    expected_mount = ([*spec.robot.start[:2], 0.0] if spec.mobile else
+                      [*spec.mount.position, spec.mount.top(spec.desk)])
+    yaw = math.atan2(mount[0][1], mount[0][0])
+    if (math.dist(mount.ExtractTranslation(), expected_mount) > 1e-6
+            or abs(math.remainder(yaw - (spec.robot.start[2] if spec.mobile else 0), 2*math.pi)) > 1e-6):
+        raise ValueError(f"{usd.name}: robot transform mismatch")
+    goal = roles["goal"][0]
+    lo, hi = (goal.GetCustomDataByKey(k) for k in ("task:goal_min", "task:goal_max"))
+    if lo is None or hi is None or any(l >= h for l, h in zip(lo, hi)):
+        raise ValueError(f"{usd.name}: missing or empty success volume")
+    if math.dist([(lo[i]+hi[i])/2 for i in (0, 1)], spec.bin.center) > 1e-6:
+        raise ValueError(f"{usd.name}: goal centre mismatch")
     for prim, can in zip(targets, spec.cans, strict=True):
         cylinder = UsdGeom.Cylinder(prim)
         bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default"]).ComputeWorldBound(prim).ComputeAlignedRange()
@@ -51,7 +78,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("batch", type=Path)
     parser.add_argument("--pipeline-root", required=True, type=Path)
+    parser.add_argument("--results-dir", type=Path, help="shared results folder for the nominal control and its live batch")
     parser.add_argument("--dispatch", action="store_true", help="owner-approved cloud execution")
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--pilot-three", action="store_true", help="run one control and both realised extrema of one recipe")
+    subset.add_argument("--baseline-only", action="store_true", help="verify the nominal task before the two variations")
     args = parser.parse_args()
     folder = args.batch.resolve().parent
     root = args.pipeline_root.resolve()
@@ -61,8 +92,23 @@ def main():
     from pipeline.spec import load_spec
 
     batch = json.loads(args.batch.read_text(encoding="utf-8"))
+    rows = batch["environments"]
+    if args.baseline_only:
+        rows = [r for r in rows if r["factor"] is None][:1]
+        if not rows:
+            parser.error("batch has no nominal control")
+    if args.pilot_three:
+        controls = [r for r in rows if r["factor"] is None]
+        neutral = {r["factor"]: (1 if r["op"] == "scale_property" else 0) for r in batch["recipes"]}
+        varied = sorted((r for r in rows if r["factor"] and abs(r["parameter"] - neutral[r["factor"]]) > 1e-9),
+                        key=lambda r: r["parameter"])
+        if (not controls or len({r["factor"] for r in varied}) != 1 or len(varied) < 2
+                or varied[0]["changes"] == varied[-1]["changes"]):
+            parser.error("--pilot-three requires a control and two distinct variations of a single factor")
+        control = controls[0]
+        rows = [control, varied[0], varied[-1]]
     jobs = []
-    for row in batch["environments"]:
+    for row in rows:
         key = row["environment_id"]
         spec = load_spec(folder / f"{key}.json")
         usd = folder / f"{key}.usda"
@@ -70,7 +116,7 @@ def main():
                 or scene_version(usd) != row["scene_version"]):
             raise ValueError(f"export binding mismatch for {key}")
         check_stage(usd, spec)
-        jobs.append((key, spec.scenario, usd, row["scene_asset"], row["scene_version"]))
+        jobs.append((key, spec, usd, row["scene_asset"], row["scene_version"]))
     if len(jobs) != len({job[0] for job in jobs}):
         raise ValueError("duplicate environment ID")
     print(f"Verified {len(jobs)} standalone USDs, hashes, task roles, robot bindings and target poses/colliders.")
@@ -84,10 +130,10 @@ def main():
                                      "Dockerfile", "uv.lock"], text=True)
     if batch["policy_version"] != revision or dirty:
         parser.error("fixed policy requires the recorded clean pipeline checkout revision")
+    results = args.results_dir.resolve() if args.results_dir else folder / "results"
+    results.mkdir(parents=True, exist_ok=True)
     os.chdir(root)
-    results = folder / "results"
-    results.mkdir(exist_ok=True)
-    for key, scenario, usd, asset, version in jobs:
+    for key, spec, usd, asset, version in jobs:
         destination = results / f"{key}.json"
         if destination.exists():
             saved = json.loads(destination.read_text(encoding="utf-8"))
@@ -101,13 +147,16 @@ def main():
             gate, = check.wait().runs
         outcome = str(gate.outcome).lower().split(".")[-1]
         evidence = dict(run_id=gate.scenario_run_id, outcome=outcome, results=gate.results or {})
-        if outcome == "passed":
-            summary = evaluate(scenario, asset, version, 1, 0.0, "15m", ["spread"])
+        bound = (evidence["results"].get("scene_asset"), evidence["results"].get("scene_version")) == (asset, version)
+        if outcome == "passed" and bound:
+            summary = evaluate(spec.scenario, asset, version, 1, 0.0, "15m", ["spread"])
+            for run in summary["runs"]:
+                run["layout_check"] = runtime_layout(run.get("results") or {}, asset, version, spec)
         else:
             # A measured failing scene check is a geometry failure. An engine crash is unscorable.
             measured = "target_moves_m" in evidence["results"] or any(
                 c.get("passed") is False for c in evidence["results"].get("checks", []))
-            status = "invalid_environment" if outcome == "failed" and measured else "error"
+            status = "invalid_environment" if outcome == "failed" and measured and bound else "error"
             summary = dict(status=status, success=None, scene_asset=asset, scene_version=version)
         summary["scene_check"] = evidence
         summary.update(environment_id=key, policy_version=revision, source="Antioch fixed-policy run")

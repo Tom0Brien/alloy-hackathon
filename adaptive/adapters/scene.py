@@ -1,6 +1,7 @@
 """Normalise and project scene documents. Only this adapter knows the desk spec."""
 
 import json
+import math
 import hashlib
 import runpy
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from adaptive.core import Scene, digest, number
 from adaptive.spatial import separation_factors
+from adaptive.adapters.calibration import calibrated_input, finish_ingest
 
 
 def team_reader(path):
@@ -135,9 +137,20 @@ class SceneAdapter:
             if getattr(self, "round_support", False):
                 # The owner's SceneSpec checks the bounding rectangle of the capture.
                 rx, ry = (v / 2 for v in spec.desk.size)
-                footprints = [(can.position, (can.radius, can.radius)) for can in spec.cans]
+                footprints = []
+                for can in spec.cans:
+                    if math.isclose(rx, ry, abs_tol=1e-9):
+                        if math.hypot(*can.position) + can.radius > rx + 1e-9:
+                            raise ValueError("target footprint exceeds circular support")
+                    else:
+                        footprints.append((can.position, (can.radius, can.radius)))
                 if spec.bin.surface == "desk":
-                    footprints.append((spec.bin.center, spec.bin.outer_half_extent()))
+                    center, half = self.goal_footprint
+                    footprints.append((center, half))
+                    for can in spec.cans:
+                        dx, dy = (max(abs(x-y) - h, 0) for x, y, h in zip(can.position, center, half))
+                        if math.hypot(dx, dy) < can.radius:
+                            raise ValueError("target overlaps generated bin footprint")
                 for (x, y), (a, b) in footprints:
                     if ((abs(x) + a) / rx)**2 + ((abs(y) + b) / ry)**2 > 1:
                         raise ValueError("target or goal footprint exceeds elliptical support")
@@ -201,6 +214,7 @@ def ingest_adapter(capture, sidecar, spec_path, task, robot=None):
     """Keep the teammate's flattened capture as the source of geometry for every trial."""
     from pxr import Sdf, Usd, UsdGeom, UsdUtils
     capture = Path(capture).resolve()
+    source = Usd.Stage.Open(str(capture))
     _, _, missing = UsdUtils.ComputeAllDependencies(str(capture))
     if missing:
         raise ValueError(f"missing capture asset dependencies: {list(missing)}")
@@ -210,17 +224,23 @@ def ingest_adapter(capture, sidecar, spec_path, task, robot=None):
         if Path(ingest.__file__).resolve().parents[1] != Path(spec_path).resolve().parents[1]:
             raise ValueError("a different pipeline checkout is already imported")
         metadata = Path(sidecar) if sidecar else capture.with_suffix(".ingest.json")
+        side = {}
         if sidecar or metadata.exists():
-            name = json.loads(metadata.read_text(encoding="utf-8-sig")).get("name")
+            side = json.loads(metadata.read_text(encoding="utf-8-sig"))
+            name = side.get("name")
             if name is not None and (not isinstance(name, str) or not name or Path(name).name != name
                                      or name in {".", ".."} or ":" in name):
                 raise ValueError("sidecar name must be a local scene name")
         with tempfile.TemporaryDirectory() as tmp:
-            result = ingest.ingest_capture(capture, sidecar=sidecar, out_dir=tmp, robot=robot)
+            prepared = calibrated_input(capture, tmp, side, source)
+            result = ingest.ingest_capture(prepared, sidecar=metadata if metadata.exists() else None, out_dir=tmp, robot=robot)
             report = json.loads(result.report_path.read_text())
+            layer = Sdf.Layer.CreateAnonymous(".usda")
+            layer.TransferContent(Sdf.Layer.FindOrOpen(str(result.usd_path)))
+            stage = Usd.Stage.Open(layer)
+            finish_ingest(stage, report, side, source)
             adapter = SceneAdapter(report["spec"], reader=team_reader(spec_path), task=task)
-            adapter.capture_layer = Sdf.Layer.CreateAnonymous(".usda")
-            adapter.capture_layer.TransferContent(Sdf.Layer.FindOrOpen(str(result.usd_path)))
+            adapter.capture_layer = layer
     finally:
         sys.path.pop(0)
     stage = Usd.Stage.Open(adapter.capture_layer)
@@ -229,7 +249,6 @@ def ingest_adapter(capture, sidecar, spec_path, task, robot=None):
     if [i for i, _ in targets] != list(range(len(report["spec"]["cans"]))):
         raise ValueError("capture target indices disagree with derived spec")
     adapter.target_paths = [path for _, path in targets]
-    source = Usd.Stage.Open(str(capture))
     bound_targets = [Sdf.Path(can["from"]) for can in report["cans"] if can["from"] != "sidecar"]
     for prim in source.Traverse():
         attachment = prim.GetRelationship("capture:attachedTo")
@@ -242,24 +261,35 @@ def ingest_adapter(capture, sidecar, spec_path, task, robot=None):
         obj["prim_type"] = prim.GetTypeName()
         if obj["role"] == "support":
             adapter.round_support = prim.IsA(UsdGeom.Cylinder)
+            if adapter.round_support:
+                adapter.scene.entities["support"]["shape"] = "cylinder"
         attachment = prim.GetRelationship("capture:attachedTo")
         if attachment:
             obj["attached_to"] = [str(path) for path in attachment.GetTargets()]
             obj["joint"] = prim.GetAttribute("capture:joint").Get()
     for i, target in enumerate(report["cans"]):
         adapter.scene.entities[f"target-{i}"]["source"] = target["from"]
-    adapter.scene.context.update(capture_metadata=report["capture_metadata"], warnings=result.warnings,
+    adapter.scene.context.update(capture_metadata=report["capture_metadata"], warnings=report["warnings"],
                                  robot=report["spec"].get("robot"), scenario=report["scenario"],
                                  objects=report["objects"], frame=report["frame"], scale_check=report["scale_check"],
                                  target_physics="Evaluation cylinders. Mass may be a simulator default.")
     adapter.scene.key = digest([adapter.scene.key, adapter.capture_layer.ExportToString()])
     adapter.capture_report = {k:report[k] for k in ("scenario", "frame", "scale_check", "warnings", "objects", "cans", "capture_metadata")}
+    if side.get("adaptive"):
+        adapter.capture_report["calibration"] = adapter.scene.context["calibration"] = side["adaptive"]
     adapter.capture_report["inputs"] = {}
     for key, file in (("scene", capture), ("sidecar", report["sidecar"])):
         if file:
             path = Path(file)
             adapter.capture_report["inputs"][key] = dict(name=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     if adapter.round_support:
+        if report["spec"]["bin"].get("surface", "desk") == "desk":
+            goal, = (p for p in stage.Traverse() if p.GetCustomDataByKey("task:role") == "goal")
+            bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default"]).ComputeWorldBound(goal).ComputeAlignedRange()
+            center, half = list(bounds.GetMidpoint())[:2], [v / 2 for v in list(bounds.GetSize())[:2]]
+            adapter.goal_footprint = center, half
+            if any(block.rect_gap(center, half) < 0 for block in adapter.reader(adapter.raw).clutter):
+                raise ValueError("generated bin including rim overlaps protected clutter")
         adapter.validate([])
     return adapter
 
