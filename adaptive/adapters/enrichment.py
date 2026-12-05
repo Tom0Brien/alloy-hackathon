@@ -108,7 +108,9 @@ def semantic_geometry(scene, support_id):
 def configure(adapter, domain, spec_path=None):
     from adaptive.adapters.scene import SceneAdapter
     scene = adapter.scene
-    support = domain.get("support")
+    if not isinstance(domain, dict) or not isinstance(domain.get("support"), str):
+        raise ValueError("an enrichment domain must name a registered support")
+    support = domain["support"]
     if type(adapter) is not SceneAdapter or support not in scene.entities:
         raise ValueError("no supported insertion surface in this adapter")
     if adapter.team and support != "support":

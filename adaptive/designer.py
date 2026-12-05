@@ -31,8 +31,10 @@ def openai_plan(payload):
     schema = {"type": "object", "additionalProperties": False, "required": ["recipes"],
               "properties": {"recipes": {"type": "array", "items": recipe}}}
     if "experiment" in payload:
+        if payload["experiment"].get("operation_scope") == "enrichment":
+            recipe["properties"]["factor"]["enum"] = sorted(payload["experiment"]["eligible_factors"])
         recipe["required"].append("hypothesis_feature")
-        recipe["properties"]["hypothesis_feature"] = {"type": "string", "enum": sorted(set(payload["baseline_features"]) | {"parameter"})}
+        recipe["properties"]["hypothesis_feature"] = {"type": "string", "enum": sorted(set(payload["baseline_features"]) | {"parameter"} | set(payload.get("additional_measurements", [])))}
         schema["required"].append("experiment_suggestion")
         schema["properties"]["experiment_suggestion"] = {
             "type": "object", "additionalProperties": False,
@@ -63,7 +65,11 @@ def openai_plan(payload):
                  "unavailable interventions separately. Treat competing explanations and feasibility as unresolved "
                  "unless independently established. Do not assert that other features stay fixed. Explain which "
                  "measurable relationship each edit probes and why it matters for this task. Do not infer "
-                 "physical measurements."},
+                 "physical measurements. For add_obstacle, choose an approved primitive, count and reference "
+                 "through its factor ID. Its range is horizontal centre distance in metres. Explain why a "
+                 "non-target at this reference tests a meaningful hypothesis. For insertion use hypothesis_feature "
+                 "enrichment/reference_gap_m or parameter. Task-relative placement is a "
+                 "geometric proxy. Only a verified observation can support a trajectory-conditioned claim."},
                 {"role": "user", "content": json.dumps(payload, allow_nan=False)},
             ],
         }).encode(),
@@ -104,15 +110,23 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
                            context=scene.context, previous=previous, observations=findings, maximum_factors=max_factors)
             if experiment is not None:
                 payload.update(experiment=experiment, hypothesis_ledger=hypotheses or {})
+            if any(c["op"] == "add_obstacle" for c in scene.capabilities.values()):
+                payload["additional_measurements"] = ["enrichment/reference_gap_m"]
             response = request(payload)
             suggestions, receipt = response if isinstance(response, tuple) else (response, {})
             selected = {}
             for item in suggestions:
                 recipe = {k: item[k] for k in ("factor", "range", "rationale")}
                 check_recipe(scene, recipe)
+                if experiment and experiment.get("operation_scope") == "enrichment" and recipe["factor"] not in experiment["eligible_factors"]:
+                    raise ValueError("model selected a factor outside the requested enrichment experiment")
                 if "hypothesis_feature" in item:
                     feature = item["hypothesis_feature"]
-                    if feature != "parameter" and feature not in payload["baseline_features"]:
+                    inserting = scene.capabilities[recipe["factor"]]["op"] == "add_obstacle"
+                    is_insertion_gap = inserting and feature == "enrichment/reference_gap_m"
+                    if inserting and feature != "parameter" and not is_insertion_gap:
+                        raise ValueError("insertion leaves the proposed baseline-only measurement unchanged")
+                    if feature != "parameter" and feature not in payload["baseline_features"] and not is_insertion_gap:
                         raise ValueError("unavailable hypothesis measurement")
                     recipe["hypothesis_feature"] = feature
                 if recipe["factor"] in selected:

@@ -115,7 +115,7 @@ def register(ledger, recipes, unsupported=None):
         entry.setdefault("rationale", r.get("hypothesis_rationale", r["rationale"]))
         if r.get("hypothesis_feature"):
             entry.setdefault("proposed_feature", r["hypothesis_feature"])
-        entry["operation"] = {k: r[k] for k in ("op", "entity", "axis", "property", "gains", "pair") if k in r}
+        entry["operation"] = {k: r[k] for k in ("op", "entity", "axis", "property", "gains", "pair", "asset", "count", "support", "region") if k in r}
     for key, reason in (unsupported or {}).items():
         ledger["hypotheses"].setdefault(key, dict(status="unsupported", rationale=reason, operation=None))
 

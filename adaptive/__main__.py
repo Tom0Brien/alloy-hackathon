@@ -13,9 +13,12 @@ from adaptive.adapters.feedback import join_team_results, normalise_feedback
 from adaptive.adapters.scene import SceneAdapter, export_batch, team_reader, team_usda_writer, ingest_adapter
 from adaptive.adapters.usda import CaptureAdapter
 from adaptive.adapters.capture import DetectionAdapter
-from adaptive.core import generate_batch
+from adaptive.adapters.enrichment import configure as configure_enrichment
+from adaptive.adapters.trajectory import read_successful_reference, restore_reference
+from adaptive.enrichment import add_reference_regions, trace_hits
+from adaptive.core import digest, generate_batch
 from adaptive.evidence import empty_ledger, legacy_findings, register, update_ledger
-from adaptive.planner import allocate, recommend, review_suggestion, describe_probe
+from adaptive.planner import allocate, recommend, review_suggestion, describe_probe, enrichment_scope
 from adaptive.designer import propose_variations
 from adaptive.report import summarise
 
@@ -43,6 +46,9 @@ def main():
     designer.add_argument("--offline", action="store_true")
     designer.add_argument("--require-openai", action="store_true", help="fail if live structured discovery is unavailable")
     designer.add_argument("--reuse-design", help="sample the frozen initial manifest's recipes for a comparison")
+    parser.add_argument("--enrichment-domain", help="operating-domain JSON authorising static box insertion")
+    parser.add_argument("--reference-trajectory", help="owner binding JSON beside the downloaded successful trajectory.json")
+    parser.add_argument("--enrichment-only", action="store_true", help="restrict this pilot to authorised insertion hypotheses")
     parser.add_argument("--previous", help="previous batch.json")
     parser.add_argument("--feedback", nargs="+", help="one or more canonical result files or pipeline summaries")
     args = parser.parse_args()
@@ -91,8 +97,19 @@ def main():
                 parser.error("reconstruction options require a capture USD or detector JSON")
             adapter = SceneAdapter(raw, reader=team_reader(args.team_spec) if args.team_spec else None,
                                    task=args.task)
+    domain_version = None
+    if args.enrichment_only and not args.enrichment_domain:
+        parser.error("--enrichment-only requires --enrichment-domain")
+    if args.enrichment_domain:
+        try:
+            domain_version = configure_enrichment(adapter, read(args.enrichment_domain), args.team_spec)
+        except ValueError as exc:
+            adapter.unsupported["add_obstacle"] = str(exc)
     if bool(args.previous) != bool(args.feedback):
         parser.error("--previous and --feedback must be supplied together")
+    if args.reference_trajectory and not (domain_version and args.previous):
+        parser.error("--reference-trajectory requires an authorised enrichment domain and bound previous results")
+    reference = None
     previous, findings, audit, report = None, {}, {}, {}
     policy, controller_mode = args.policy_version, None
     ledger = None
@@ -100,6 +117,8 @@ def main():
         batch = read(args.previous)
         if batch["scene_key"] != adapter.scene.key:
             parser.error("previous batch used a different baseline or task")
+        if batch.get("enrichment_domain_version") and batch["enrichment_domain_version"] != domain_version:
+            parser.error("previous enrichment evidence requires its original operating domain")
         previous = batch["recipes"]
         feedback = join_team_results(batch, normalise_feedback([read(path) for path in args.feedback]))
         ids = {e["environment_id"] for e in batch["environments"]}
@@ -121,9 +140,20 @@ def main():
                          policy_version=policy, controller_mode=controller_mode)
         ledger, findings = update_ledger(batch, feedback, scope_key)
         report = summarise(batch, feedback)
+        reference = restore_reference(batch, ledger)
+        if args.reference_trajectory:
+            supplied = read_successful_reference(args.reference_trajectory, batch, scope, adapter.scene)
+            if reference and reference["sha256"] != supplied["sha256"]:
+                parser.error("use a separate experiment for another reference trajectory")
+            reference = supplied
+            ledger["successful_reference_key"] = digest(reference)
+        if reference and not add_reference_regions(adapter.scene, reference):
+            adapter.unsupported["observed_hand_samples"] = "No observed hand positions intersect the authorised heights and reference regions."
     experiment = None
     if args.reuse_design:
         frozen = read(args.reuse_design)
+        if frozen.get("enrichment_domain_version") != domain_version:
+            parser.error("frozen design requires the same enrichment domain")
         if args.previous or frozen["scene_key"] != adapter.scene.key or frozen.get("findings") or frozen.get("feedback"):
             parser.error("comparison requires an initial design for the same scene")
         if policy and frozen.get("policy_version") != policy:
@@ -135,6 +165,8 @@ def main():
         ledger = ledger or empty_ledger(adapter.scene.key, adapter.scene.task, policy, controller_mode)
         register(ledger, [], adapter.unsupported)
         experiment = recommend(adapter.scene, ledger, args.count, args.max_factors)
+        if args.enrichment_only:
+            enrichment_scope(adapter.scene, experiment, ledger)
         if experiment["eligible_factors"]:
             # Keep the request receipt immutable even when allocation annotates the final plan.
             proposals, design = propose_variations(adapter.scene, findings, previous, offline=args.offline,
@@ -170,6 +202,28 @@ def main():
     batch.update(designer=design, findings=legacy_findings(findings), experimental_findings=findings, feedback=audit, previous_condition_report=report,
                  policy_version=policy, controller_mode=controller_mode, task=adapter.scene.task,
                  capabilities=adapter.scene.capabilities, unsupported=adapter.unsupported)
+    if reference:
+        batch["successful_reference"] = reference
+    if domain_version:
+        for row in batch["environments"]:
+            inserted = [e["entity"] for e in row["changes"] if e["field"] == "add_obstacle"]
+            if inserted:
+                row["enrichment_validation"] = dict(
+                    entities=inserted, physical="full footprint on support; no initial overlap with registered occupancy",
+                    operating_domain="asset, count, reference distance, region and minimum clearance checked",
+                    simulator="team SceneSpec accepted" if adapter.team else "semantic JSON only",
+                    robot_task_feasibility="unknown", execution="pending")
+                if adapter.scene.capabilities[row["factor"]]["region"] == "observed_hand_samples":
+                    row["enrichment_validation"]["observed_hand_hits"] = {
+                        e["entity"]: trace_hits(adapter.scene, e["value"])[0] for e in row["changes"]}
+        batch["enrichment_domain_version"] = domain_version
+        batch["enrichment_domain"] = adapter.scene.context["enrichment_domain"]
+        counts = {}
+        for reason, n in batch["rejections"].items():
+            kind = next((k for k in ("simulator compatibility", "physical", "domain", "evidence") if k + ":" in reason),
+                        "adapter validation")
+            counts[kind] = counts.get(kind, 0) + n
+        batch["generation"].update(outer_candidate_rejections=counts, geometry_rejected=counts.get("physical", 0))
     if hasattr(adapter, "capture_report"):
         batch["capture"] = adapter.capture_report
     if args.also_usda and not (args.team_spec and adapter.team):

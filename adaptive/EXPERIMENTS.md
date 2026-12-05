@@ -37,7 +37,7 @@ The portable regression below supplies hypothetical outcomes, including the save
 | Uniform failure | Diagnose nominal execution and independent feasibility. Probe nearer the baseline within declared bounds. A newly failing nominal with uniformly failing results can reopen diagnosis in a later round. |
 | No executable contrast | Report the limitation and any useful alternative exploration. Export the realised count and unfilled budget when constraints prevent allocation. |
 
-The constants in `evidence.py` are screening heuristics. A reliability estimate over the deployment population requires a separate frozen representative cohort. A model rationale is a hypothesis. Only bound results update observed counts. The planner currently executes planar translations, derived planar separations and editable scalar multipliers.
+The constants in `evidence.py` are screening heuristics. A reliability estimate over the deployment population requires a separate frozen representative cohort. A model rationale is a hypothesis. Only bound results update observed counts. The planner executes planar translations, derived planar separations and editable scalar multipliers. An optional operating domain also enables [static obstacle enrichment](ENRICHMENT.md).
 
 ## Manifest contract
 

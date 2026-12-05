@@ -1,6 +1,6 @@
 # Adaptive evaluation
 
-The experimental branch documents fixed-policy experiment selection, machine-readable evidence and local reproduction in the [experiment design guide](EXPERIMENTS.md).
+The experimental branch documents fixed-policy experiment selection in the [experiment design guide](EXPERIMENTS.md). For generated static distractors, the three-scene owner handoff and live OpenAI commands, see the [enrichment pilot](ENRICHMENT.md).
 
 Use [the capture-to-Antioch handoff](BRIDGE.md) for the current teammate revisions, browser USD and detector JSON inputs, live discovery, pilot preflight and owner commands.
 

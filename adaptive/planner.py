@@ -8,6 +8,8 @@ from adaptive.evidence import SCORED
 
 
 def direction(cap):
+    if cap["op"] == "add_obstacle":
+        return {("additional static obstacle", cap["support"]): 1}
     if cap["op"] == "scale_property":
         return {(cap["entity"], cap["property"]): 1}
     if cap["op"] == "translate":
@@ -76,7 +78,7 @@ def recommend(scene, ledger, count, max_factors=None):
     recent_uniform_failure = "successes" not in latest and any(recent_nominal.get(k) for k in SCORED - {"successes"})
     if "successes" not in eligible or recent_uniform_failure:
         plan.update(purpose="diagnose", rationale="Check nominal execution and probe closer to the trusted baseline.",
-                    maximum_factors=1)
+                    eligible_factors=[k for k in factors if scene.capabilities[k]["op"] != "add_obstacle"], maximum_factors=1)
         plan["limitations"].append("Uniform failure does not establish physical infeasibility.")
         return plan
     active = [k for k in factors if k in entries]
@@ -94,6 +96,10 @@ def recommend(scene, ledger, count, max_factors=None):
         for key in factors:
             cap = scene.capabilities[key]
             if not add_direction(list(basis), cap):
+                continue
+            if cap["op"] == "add_obstacle":
+                if any(cap["entity"] in f.split("/")[1:] for f in e["competing_features"]):
+                    alternatives.append(key)
                 continue
             for endpoint in cap["range"]:
                 projected = measure(realise(scene, key, endpoint)[0])
@@ -163,6 +169,54 @@ def recommend(scene, ledger, count, max_factors=None):
     return plan
 
 
+def placement_evidence(cap, ledger):
+    links = {}
+    successes = 0
+    for condition in ledger["conditions"].values():
+        successes += sum(a["outcome"] == "successes" for a in condition["attempts"].values())
+    for key, entry in ledger["hypotheses"].items():
+        if not entry.get("failures") or entry["status"] in {"contradicted", "unsupported"}:
+            continue
+        features = entry.get("competing_features", [])
+        op = entry.get("operation") or {}
+        if cap["entity"] in [op.get("entity"), *op.get("pair", [])] or any(
+                cap["entity"] in feature.split("/")[1:] for feature in features):
+            links[key] = dict(status=entry["status"], features=features, conditions=entry["conditions"],
+                              successes=entry["successes"], failures=entry["failures"],
+                              environment_ids=entry["environment_ids"])
+    basis = "scoped_outcome_hypothesis" if links else "scene_and_task"
+    if cap["region"] == "observed_hand_samples":
+        basis = "successful_reference_execution"
+    elif successes and not links:
+        basis = "scene_and_task_with_prior_success"
+    return dict(basis=basis,
+                region_basis=cap["region"], reference=cap["entity"], related_hypotheses=links,
+                scoped_successes=successes, sources=ledger.get("sources", []))
+
+
+def enrichment_scope(scene, plan, ledger):
+    """A requested insertion pilot still respects diagnosis and confirmation boundaries."""
+    plan["operation_scope"] = "enrichment"
+    available = [k for k, c in scene.capabilities.items() if c["op"] == "add_obstacle"]
+    eligible = [k for k in plan["eligible_factors"] if k in available]
+    if plan["purpose"] == "diagnose":
+        eligible = []
+        plan["limitations"].append("Resolve baseline diagnosis before adding obstacles.")
+        plan["nominal_only"] = not ({"environment_infeasible", "invalid_environment"} & plan.get("baseline_outcomes", {}).keys())
+    elif not eligible and available:
+        plan["parent_purpose"] = plan["purpose"]
+        plan.update(purpose="explore", rationale="Test a structural extension of the prior hypothesis; existing contrast bands apply only to their original edit.")
+        for key in ("comparison", "interval", "repeats", "requested_contrast"):
+            plan.pop(key, None)
+        eligible = available
+    if not eligible:
+        plan["limitations"].append("No eligible executable static insertion.")
+    related = [k for k in eligible if placement_evidence(scene.capabilities[k], ledger)["related_hypotheses"]]
+    eligible = related or eligible
+    observed_regions = [k for k in eligible if scene.capabilities[k]["region"] == "observed_hand_samples"]
+    plan["eligible_factors"] = observed_regions or eligible
+
+
 def allocate(scene, plan, suggestions, ledger):
     by_key = {r["factor"]: r for r in suggestions}
     eligible = plan["eligible_factors"]
@@ -205,7 +259,15 @@ def allocate(scene, plan, suggestions, ledger):
                 feature = f"property/{cap['entity']}/{cap['property']}"
             elif cap["op"] == "separation":
                 feature = "distance/" + "/".join(sorted(cap["pair"]))
+            elif cap["op"] == "add_obstacle":
+                feature = "enrichment/reference_gap_m"
             r["hypothesis_feature"] = feature
+        if cap["op"] == "add_obstacle":
+            r.update(support=cap["support"], asset=cap["asset"], count=cap["count"], region=cap["region"],
+                     purpose=plan["purpose"], placement_evidence=placement_evidence(cap, ledger))
+            if cap["region"] == "observed_hand_samples":
+                ref = scene.context["successful_reference"]
+                r["placement_evidence"]["successful_reference"] = {k: ref[k] for k in ("run_id", "environment_id", "scene_version", "policy_version", "sha256", "channel")}
         chosen.append(r)
         if len(chosen) >= plan["maximum_factors"]:
             break
@@ -213,6 +275,13 @@ def allocate(scene, plan, suggestions, ledger):
     if plan["purpose"] == "discriminate":
         plan["requested_contrast"] = dict(vary_one_of=plan["competing_features"],
                                           hold_others_approximately_fixed=True, probe_operations=plan["hypotheses"])
+        if chosen and all(r["op"] == "add_obstacle" for r in chosen):
+            plan["requested_contrast"].update(vary_one_of=["enrichment/reference_gap_m"],
+                                             fixed_original_features=plan["competing_features"])
+            plan["rationale"] = "Vary clearance to new clutter at the reference while preserving the original layout."
+            plan["limitations"].append("This tests a related local obstruction hypothesis. It cannot isolate the original pairwise effect.")
+            for r in chosen:
+                r["rationale"] = plan["rationale"]
     return chosen
 
 
