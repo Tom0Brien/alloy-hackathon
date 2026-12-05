@@ -176,3 +176,11 @@ details.tech { margin-top: 14px; border-top: 1px solid var(--line); padding-top:
   .drop { inset: 14px 14px 130px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Alloy diagnosis */
+label.check { display: flex; gap: 8px; align-items: center; color: var(--ink); font-size: 14px; margin-top: 14px; }
+label.check input { width: auto; margin: 0; }
+.alloy { margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: var(--wash); border: 1px solid var(--line); font-size: 14px; display: grid; gap: 6px; justify-items: start; }
+.alloy span { color: var(--muted); }
+.alloy .answer { white-space: pre-wrap; max-height: 280px; overflow: auto; line-height: 1.5; justify-self: stretch; }
+.alloy.muted { color: var(--muted); }

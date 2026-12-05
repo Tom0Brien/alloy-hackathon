@@ -217,7 +217,7 @@ def start_runs(body: dict) -> dict:
                                 "summary": None, "exit_code": None}
             order.append(r["label"])
         job = {"name": name, "batch_dir": rel(batch_dir), "created": time.time(), "envs": envs, "order": order,
-               "seeds": seeds, "jitter": jitter, "drop": drop}
+               "seeds": seeds, "jitter": jitter, "drop": drop, "alloy": bool(body.get("alloy", alloy_ready()))}
         _save(job)
         job["thread"] = threading.Thread(target=_worker, args=(job,), daemon=True)
         JOBS[name] = job
@@ -240,7 +240,8 @@ def _worker(job: dict) -> None:
             with log.open("w", encoding="utf-8") as handle:
                 handle.write("$ python -m pipeline " + " ".join(args[len(PIPELINE):]) + "\n")
                 handle.flush()
-                proc = subprocess.run(args, cwd=REPO, stdout=handle, stderr=subprocess.STDOUT, check=False, env=CHILD_ENV)
+                env = {**CHILD_ENV, "PIPELINE_ALLOY": "1" if job.get("alloy") else "0"}
+                proc = subprocess.run(args, cwd=REPO, stdout=handle, stderr=subprocess.STDOUT, check=False, env=env)
             st["exit_code"] = proc.returncode
         except OSError as error:
             st["exit_code"] = -1
@@ -337,7 +338,9 @@ def status(name: str) -> dict:
     if not job:
         raise ValueError("No runs recorded for this scene yet.")
     thread = job.get("thread")
+    alloy_thread = ALLOY_JOBS.get(name)
     out = {"name": name, "batch_dir": job["batch_dir"], "running": bool(thread and thread.is_alive()),
+           "alloy_running": bool(alloy_thread and alloy_thread.is_alive()), "alloy_ready": alloy_ready(),
            "seeds": job["seeds"], "jitter": job["jitter"], "envs": []}
     for label in job["order"]:
         st = dict(job["envs"][label])
@@ -346,6 +349,9 @@ def status(name: str) -> dict:
         log = REPO / st["log"]
         st["log_tail"] = log.read_text(encoding="utf-8", errors="replace")[-5000:] if log.exists() else ""
         st["elapsed_s"] = round((st["ended"] or time.time()) - st["started"]) if st["started"] else 0
+        invocation = re.search(r"invocation (\S+?)[ ;]", st["log_tail"])
+        if st["state"] == "running" and invocation and (OUTPUTS / invocation.group(1) / "summary.json").exists():
+            st["phase"] = "alloy"  # the run is back from Antioch; failed runs are being sent to Alloy
         if st["summary"] and (REPO / st["summary"]).exists():
             summary = json.loads((REPO / st["summary"]).read_text(encoding="utf-8"))
             out_dir = (REPO / st["summary"]).parent
@@ -357,10 +363,68 @@ def status(name: str) -> dict:
                 results = r.get("results") or {}
                 st["runs"].append({k: r.get(k) for k in ("run_id", "outcome", "seed", "drop_pattern", "cans_cleared",
                                                          "cans_total", "failures", "error")} |
-                                  {"clutter_contacts": results.get("clutter_contacts"),
+                                  {"clutter_contacts": results.get("clutter_contacts"), "alloy": _alloy_for(run_dir),
                                    "video": _video_for(run_dir, r.get("video")), "artifacts": _artifacts(run_dir)})
         out["envs"].append(st)
     return out
+
+
+ALLOY_JOBS: dict[str, threading.Thread] = {}
+
+
+def alloy_ready() -> bool:
+    """Alloy uploads need ALLOY_API_KEY (environment or the repository .env)."""
+    if os.environ.get("ALLOY_API_KEY"):
+        return True
+    env = REPO / ".env"
+    try:
+        lines = env.read_text(encoding="utf-8-sig", errors="replace").splitlines() if env.exists() else []
+    except OSError:
+        return False
+    return any(line.split("=", 1)[0].strip() == "ALLOY_API_KEY" and line.split("=", 1)[1].strip() for line in lines if "=" in line)
+
+
+def _alloy_for(run_dir: Path) -> dict | None:
+    """Alloy's diagnosis of a failed run (pipeline/alloy_failures.py), or why there isn't one."""
+    agent, upload = run_dir / "alloy-agent.json", run_dir / "alloy-upload.json"
+    out = {}
+    try:
+        if agent.exists():
+            reply = json.loads(agent.read_text(encoding="utf-8"))
+            out["answer"] = reply.get("answer") or reply.get("message")
+        if upload.exists():
+            state = json.loads(upload.read_text(encoding="utf-8"))
+            out["error"] = state.get("error")
+            out["uploaded"] = bool(state.get("key"))
+    except (OSError, ValueError):
+        return None
+    return out or None
+
+
+def ask_alloy(name: str) -> dict:
+    """Re-run the Alloy follow-up (upload + diagnosis) for every failed run of the scene's latest test."""
+    name = slug(name)
+    job = _load(name)
+    if not job:
+        raise ValueError("No runs recorded for this scene yet.")
+    if ALLOY_JOBS.get(name) and ALLOY_JOBS[name].is_alive():
+        return status(name)
+    dirs = [(REPO / st["summary"]).parent for st in job["envs"].values() if st.get("summary") and (REPO / st["summary"]).exists()]
+    if not dirs:
+        raise ValueError("No finished runs to diagnose.")
+    log = REPO / job["batch_dir"] / "alloy.log"
+
+    def work():
+        with log.open("a", encoding="utf-8") as handle:
+            for directory in dirs:
+                handle.write(f"$ python -m pipeline alloy-failures {rel(directory)}\n")
+                handle.flush()
+                subprocess.run([*PIPELINE, "alloy-failures", rel(directory)], cwd=REPO, stdout=handle,
+                               stderr=subprocess.STDOUT, check=False, env=CHILD_ENV)
+
+    ALLOY_JOBS[name] = threading.Thread(target=work, daemon=True)
+    ALLOY_JOBS[name].start()
+    return status(name)
 
 
 def bundle(name: str) -> tuple[str, bytes]:
@@ -459,7 +523,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_file(SHARED[url.path])
             if url.path == "/api/config":
                 return self.reply(200, {"robots": [{"id": r, "label": ROBOT_INFO.get(r, r)} for r in ROBOTS],
-                                        "openai": bool(api_key()), "task": DEFAULT_TASK})
+                                        "openai": bool(api_key()), "alloy": alloy_ready(), "task": DEFAULT_TASK})
             if url.path == "/api/status":
                 return self.reply(200, status(query.get("name", [""])[0]))
             if url.path == "/api/jobs":
@@ -520,6 +584,8 @@ class Handler(SimpleHTTPRequestHandler):
                 result = prepare(body)
             elif self.path == "/api/run":
                 result = start_runs(body)
+            elif self.path == "/api/alloy":
+                result = ask_alloy(body.get("name", ""))
             else:
                 return self.reply(404, {"error": "Unknown endpoint."})
             self.reply(200, result)

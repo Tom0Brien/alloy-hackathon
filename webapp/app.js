@@ -14,7 +14,7 @@ const ROBOTS = {
 const S = {step: 1, images: [], scene: null, meshes: null, groups: null, rootOf: new Map(), active: null, blocked: true,
   roles: new Map(), robot: 'franka_pedestal', robots: [], bin: null, binSurface: 'desk', robotPose: null, robotPlaced: false,
   mode: 'target', prepared: null, status: null, captureId: null, openai: false, hasHistory: false};
-let controller, mediaUrl, captureVersion = 0, editVersion = 0, checkTimer, drag = null, poll = null;
+let controller, mediaUrl, captureVersion = 0, editVersion = 0, checkTimer, drag = null, poll = null, alloyPoll = null;
 
 async function post(path, data, signal) {
   const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data), signal});
@@ -621,7 +621,7 @@ $('run').onclick = async () => {
     ...adverse.map((env, i) => ({env, label: adverse.length > 1 ? 'adverse-' + (i + 1) : 'adverse', title: 'Harder version: ' + envById(env).plain}))];
   $('run').disabled = true;
   try {
-    S.status = await post('/api/run', {name: S.prepared.name, batch_dir: S.prepared.batch_dir, runs,
+    S.status = await post('/api/run', {name: S.prepared.name, batch_dir: S.prepared.batch_dir, runs, alloy: !!S.alloy && $('alloyOn').checked,
       seeds: $('seeds').valueAsNumber || 1, jitter: ($('jitter').valueAsNumber || 0) / 1000});
     renderRunStatus(); startPolling(S.prepared.name);
   } catch (e) { $('runStatus').innerHTML = `<div class="problem"><b>Couldn't start the test</b>${esc(e.message)}</div>`; updateRunButton(); }
@@ -643,6 +643,7 @@ function phase(env) {
   if (env.state === 'queued') return ['Waiting for the first test to finish', 0];
   if (env.state === 'done') return ['Finished', 1];
   if (env.state === 'failed' || env.state === 'interrupted') return [failure(env), 1];
+  if (env.phase === 'alloy') return ['Back from the simulator. Asking Alloy why any failures happened', .95];
   if (/^summary\s/m.test(log)) return ['Saving the video', .92];
   if (/^eval\s/m.test(log)) return ['The robot is working in simulation', .6];
   if (/^pushed\s/m.test(log)) return ['Starting the simulation', .4];
@@ -718,7 +719,7 @@ function renderResults() {
     card.innerHTML = `<div class="head"><div><h3>${esc(envTitle(env))}</h3>
         <p class="what">${esc(isInitial ? 'Exactly as you set it up' : env.title.replace(/^Harder version:\s*/, ''))}</p>
         <p><span class="verdict ${verdict[0]}">${verdict[1]}</span></p></div><svg class="minimap"></svg></div>
-      <div class="media"></div><ul class="facts">${facts(env).map(f => `<li>${esc(f)}</li>`).join('')}</ul><div class="actions dl"></div>
+      <div class="media"></div><ul class="facts">${facts(env).map(f => `<li>${esc(f)}</li>`).join('')}</ul><div class="alloybox" data-label="${esc(env.label)}"></div><div class="actions dl"></div>
       <details class="tech"><summary>Technical details</summary><div class="files"></div><svg class="plot"></svg>
         <pre class="log">${esc(env.log_tail)}</pre></details>`;
     miniMap(card.querySelector('.minimap'), env.spec, isInitial ? null : st.envs.find(e => e.label === 'initial')?.spec, 80);
@@ -744,6 +745,34 @@ function renderResults() {
     card.querySelectorAll('pre.log').forEach(pre => requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; }));
     return card;
   }));
+  updateAlloy();
+}
+// Alloy's explanation of failed runs (Tom's pipeline/alloy_failures.py writes alloy-agent.json next to each run).
+function alloyHtml(env) {
+  const st = S.status, failed = (env.runs || []).filter(r => !String(r.outcome).endsWith('passed'));
+  if (!failed.length) return '';
+  const answers = failed.map(r => r.alloy?.answer).filter(Boolean), errors = failed.map(r => r.alloy?.error).filter(Boolean);
+  const md = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/^#+\s*(.*)$/gm, '<b>$1</b>');
+  if (answers.length) return `<div class="alloy"><b>Why it failed, according to Alloy</b><div class="answer">${md(answers.join('\n\n'))}</div></div>`;
+  if (st.alloy_running) return '<div class="alloy"><b>Alloy is looking at this run…</b><span>This usually takes a minute or two.</span></div>';
+  if (!st.alloy_ready) return '<div class="alloy muted">Add ALLOY_API_KEY to the .env file to have Alloy explain failures.</div>';
+  return `<div class="alloy"><b>${errors.length ? 'Alloy couldn\'t explain this run yet' : 'Want to know why it failed?'}</b>${errors.length ? `<span>${esc(errors[0])}</span>` : ''}<button type="button" class="askAlloy">Ask Alloy why</button></div>`;
+}
+function updateAlloy() {
+  document.querySelectorAll('.alloybox').forEach(box => {
+    const env = S.status?.envs.find(e => e.label === box.dataset.label);
+    box.innerHTML = env ? alloyHtml(env) : '';
+    box.querySelector('.askAlloy')?.addEventListener('click', askAlloy);
+  });
+}
+async function askAlloy() {
+  try { S.status = await post('/api/alloy', {name: S.status.name}); updateAlloy(); }
+  catch (e) { document.querySelectorAll('.alloybox .alloy').forEach(b => b.insertAdjacentHTML('beforeend', `<span>${esc(e.message)}</span>`)); return; }
+  clearInterval(alloyPoll);
+  alloyPoll = setInterval(async () => {
+    try { S.status = await get('/api/status?name=' + encodeURIComponent(S.status.name)); updateAlloy(); if (!S.status.alloy_running) clearInterval(alloyPoll); }
+    catch (e) { /* keep trying */ }
+  }, 5000);
 }
 // Height of the hand and of each target over time, from the scenario's trajectory.json (10 Hz).
 async function plotTrajectory(svg, path) {
@@ -809,7 +838,7 @@ $('history').onchange = async () => {
 (async () => {
   try {
     const config = await get('/api/config');
-    S.robots = config.robots; S.openai = config.openai;
+    S.robots = config.robots; S.openai = config.openai; S.alloy = config.alloy; $('alloyRow').hidden = !config.alloy;
     $('task').value = config.task;
     if (!config.openai) $('designer').value = 'offline';
   } catch (e) { status('The app server isn\'t responding. Start it with: uv run python webapp/server.py', true); }
