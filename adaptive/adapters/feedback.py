@@ -153,7 +153,7 @@ def join_team_results(batch, rows):
             continue
         matches = by_asset.get(binding, [])
         env = by_id.get(row["environment_id"])
-        if env and env.get("scene_version") and row["environment_id"] not in matches:
+        if env and row["environment_id"] not in matches and (env.get("scene_version") or row.get("source") == "Antioch fixed-policy run"):
             raise ValueError("result asset version conflicts with its environment ID")
         if not row["environment_id"] and len(matches) == 1:
             row["environment_id"] = matches[0]
@@ -167,6 +167,9 @@ def join_team_results(batch, rows):
                     not row.get("policy_version") or row["policy_version"] != batch.get("policy_version")):
                 raise ValueError("owner controller revision missing or mismatched")
             assess_evidence(row)
+            if row.get("feasibility_evidence") and not env.get("scene_version"):
+                row["feasibility"] = "unknown"
+                row["evidence_issues"].append("manifest has no registered asset version for this witness")
     successful = {(r.get("environment_id"), r.get("scene_version"), r.get("task")) for r in rows
                   if outcome_category(r) == "successes"}
     for row in rows:

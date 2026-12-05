@@ -51,3 +51,8 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual([outcome_category(r) for r in joined], ["failure_attribution_unknown", "successes"])
         self.assertTrue(joined[0]["evidence_conflict"])
         self.assertEqual(outcome_category(self.assess(None, status="timeout")), "unscored")
+
+    def test_unversioned_manifest_cannot_verify_supplied_asset(self):
+        rows = [self.assess(self.witness)]
+        batch = dict(task="carry", environments=[dict(environment_id="e", factor="probe")])
+        self.assertEqual(join_team_results(batch, rows)[0]["feasibility"], "unknown")

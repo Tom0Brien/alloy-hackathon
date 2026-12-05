@@ -1,0 +1,497 @@
+{
+  "scene_key": "f540b61955fd84b3bbc08357",
+  "policy_version": "23e5790b3c52091ec9da6defdf7dfbb07686ab05",
+  "task": "Place the designated target in the goal without contacting protected clutter.",
+  "recipes": [
+    {
+      "factor": "separation/clutter-1/target-0",
+      "range": [
+        -0.05,
+        0.05
+      ],
+      "rationale": "This single, high-information factor slides the target along the original line between the target and the large nearby clutter item (clutter-1, the laptop). It directly probes the measurable relationship between centre-to-centre separation and the occurrence of contact with protected clutter (i.e., success rate vs. separation). Clutter-1 has a very small baseline footprint gap to the target, so small negative offsets (bringing the target closer) will increase contact risk and small positive offsets increase clearance; this isolates how sensitive placement success is to the target↔clutter-1 clearance without changing other scene variables. Using the full allowed subrange (metre offsets) gives a compact pilot sweep to estimate the separation threshold where contact events begin to appear and to inform later multi-factor experiments (path planning vs. goal approach).",
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "clutter-1",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          1,
+          -3.469446951953614e-17
+        ]
+      }
+    }
+  ],
+  "capabilities": {
+    "target-0.x": {
+      "entity": "target-0",
+      "op": "translate",
+      "axis": 0,
+      "range": [
+        -0.05,
+        0.05
+      ]
+    },
+    "target-0.y": {
+      "entity": "target-0",
+      "op": "translate",
+      "axis": 1,
+      "range": [
+        -0.05,
+        0.05
+      ]
+    },
+    "separation/clutter-0/target-0": {
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "clutter-0",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          0.9988123511248966,
+          0.04872255371340959
+        ]
+      },
+      "baseline_distance_m": 0.4104875150354758,
+      "range": [
+        -0.050059453053106814,
+        0.050059453053106814
+      ]
+    },
+    "separation/clutter-1/target-0": {
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "clutter-1",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          1,
+          -3.469446951953614e-17
+        ]
+      },
+      "baseline_distance_m": 0.2,
+      "range": [
+        -0.05,
+        0.05
+      ]
+    },
+    "separation/clutter-2/target-0": {
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "clutter-2",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          0.8364313800599595,
+          0.5480716617842885
+        ]
+      },
+      "baseline_distance_m": 0.23911106728882292,
+      "range": [
+        -0.05977776682220573,
+        0.05977776682220573
+      ]
+    },
+    "separation/goal/target-0": {
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "goal",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          -0.6591616286993092,
+          0.7520012947132965
+        ]
+      },
+      "baseline_distance_m": 1.0771258050942796,
+      "range": [
+        -0.06648924722804195,
+        0.06648924722804195
+      ]
+    },
+    "separation/mount/target-0": {
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "mount",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          0.7951690047491916,
+          0.6063878741252829
+        ]
+      },
+      "baseline_distance_m": 1.7480560631741764,
+      "range": [
+        -0.06287971450266823,
+        0.06287971450266823
+      ]
+    },
+    "separation/obstacles-0/target-0": {
+      "op": "separation",
+      "entity": "target-0",
+      "pair": [
+        "obstacles-0",
+        "target-0"
+      ],
+      "gains": {
+        "target-0": [
+          0.9535826651341416,
+          0.3011313679370973
+        ]
+      },
+      "baseline_distance_m": 0.19924858845171275,
+      "range": [
+        -0.052433839066240204,
+        0.052433839066240204
+      ]
+    }
+  },
+  "entities": {
+    "support": {
+      "role": "support",
+      "xy": [
+        0,
+        0
+      ],
+      "size": [
+        0.6,
+        0.6
+      ],
+      "shape": "cylinder"
+    },
+    "mount": {
+      "role": "robot_base",
+      "xy": [
+        -1.2,
+        -1
+      ]
+    },
+    "goal": {
+      "role": "goal",
+      "xy": [
+        0.9,
+        -0.75
+      ],
+      "surface": "floor"
+    },
+    "clutter-0": {
+      "role": "clutter",
+      "name": "object_2_wireless_mouse1",
+      "xy": [
+        -0.21999999999999997,
+        0.04
+      ],
+      "size": [
+        0.08459999999999998,
+        0.1186
+      ]
+    },
+    "clutter-1": {
+      "role": "clutter",
+      "name": "object_4_laptop1_",
+      "xy": [
+        -0.009999999999999995,
+        0.060000000000000005
+      ],
+      "size": [
+        0.30000000000000004,
+        0.22000000000000003
+      ]
+    },
+    "clutter-2": {
+      "role": "clutter",
+      "name": "object_5_laptop1_",
+      "xy": [
+        -0.009999999999999995,
+        -0.07105
+      ],
+      "size": [
+        0.30000000000000004,
+        0.0615
+      ]
+    },
+    "obstacles-0": {
+      "role": "obstacles",
+      "name": "object_3_pedestal1",
+      "xy": [
+        0,
+        0
+      ],
+      "size": [
+        0.13,
+        0.13
+      ]
+    },
+    "target-0": {
+      "role": "target",
+      "xy": [
+        0.19,
+        0.06
+      ],
+      "support": "support",
+      "size": [
+        0.053,
+        0.053
+      ],
+      "properties": {
+        "mass": 0.015,
+        "height": 0.13
+      },
+      "source": "/Workspace/Object_1_RedBull_Can1"
+    }
+  },
+  "environments": [
+    {
+      "environment_id": "env-eedf52b03f228615e4d888ef",
+      "factor": null,
+      "parameter": null,
+      "changes": [],
+      "features": {
+        "distance/clutter-0/target-0": 0.4104875150354758,
+        "footprint_gap/clutter-0/target-0": 0.3412,
+        "distance/clutter-1/target-0": 0.2,
+        "footprint_gap/clutter-1/target-0": 0.023499999999999993,
+        "distance/clutter-2/target-0": 0.23911106728882292,
+        "footprint_gap/clutter-2/target-0": 0.07745121044890131,
+        "distance/goal/target-0": 1.0771258050942796,
+        "distance/mount/target-0": 1.7480560631741764,
+        "distance/obstacles-0/target-0": 0.19924858845171275,
+        "footprint_gap/obstacles-0/target-0": 0.0985,
+        "distance/support/target-0": 0.19924858845171275
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-eedf52b03f228615e4d888ef",
+      "scene_version": "sha-b6e6b050bc04"
+    },
+    {
+      "environment_id": "env-64b69e5c71e6e7c64d3be2e1",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": 0.018393395687704664,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.20839339568770465,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.4288600021788489,
+        "footprint_gap/clutter-0/target-0": 0.35959339568770465,
+        "distance/clutter-1/target-0": 0.21839339568770466,
+        "footprint_gap/clutter-1/target-0": 0.04189339568770464,
+        "distance/clutter-2/target-0": 0.25469546085473593,
+        "footprint_gap/clutter-2/target-0": 0.08486163209747141,
+        "distance/goal/target-0": 1.0650914022413212,
+        "distance/mount/target-0": 1.7627172084644613,
+        "distance/obstacles-0/target-0": 0.21685895731154903,
+        "footprint_gap/obstacles-0/target-0": 0.11689339568770465,
+        "distance/support/target-0": 0.21685895731154903
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-64b69e5c71e6e7c64d3be2e1",
+      "scene_version": "sha-66c3a8b40c2d"
+    },
+    {
+      "environment_id": "env-111a7a6b00b8a2a682ef66ea",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": -0.022709185759551755,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.16729081424044825,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.3878068782203706,
+        "footprint_gap/clutter-0/target-0": 0.31849081424044823,
+        "distance/clutter-1/target-0": 0.17729081424044824,
+        "footprint_gap/clutter-1/target-0": 0.0007908142404482177,
+        "distance/clutter-2/target-0": 0.2204679915861736,
+        "footprint_gap/clutter-2/target-0": 0.07380423691877652,
+        "distance/goal/target-0": 1.0922283419214251,
+        "distance/mount/target-0": 1.730053227708994,
+        "distance/obstacles-0/target-0": 0.17772511507727928,
+        "footprint_gap/obstacles-0/target-0": 0.07579081424044826,
+        "distance/support/target-0": 0.17772511507727928
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-111a7a6b00b8a2a682ef66ea",
+      "scene_version": "sha-be2d1cb7f584"
+    },
+    {
+      "environment_id": "env-8e523c3644e7982b3ef5e21c",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": -0.01011194101627038,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.17988805898372962,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.4003878865772225,
+        "footprint_gap/clutter-0/target-0": 0.3310880589837296,
+        "distance/clutter-1/target-0": 0.18988805898372962,
+        "footprint_gap/clutter-1/target-0": 0.013388058983729606,
+        "distance/clutter-2/target-0": 0.23071969453128266,
+        "footprint_gap/clutter-2/target-0": 0.07500453401863,
+        "distance/goal/target-0": 1.0838178848839046,
+        "distance/mount/target-0": 1.740026165126802,
+        "distance/obstacles-0/target-0": 0.18963046634160288,
+        "footprint_gap/obstacles-0/target-0": 0.08838805898372962,
+        "distance/support/target-0": 0.18963046634160288
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-8e523c3644e7982b3ef5e21c",
+      "scene_version": "sha-9ac38ef3279d"
+    },
+    {
+      "environment_id": "env-d3b57df383bc5bc8e19f54b6",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": 0.0025932642773019467,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.19259326427730195,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.4130777187491471,
+        "footprint_gap/clutter-0/target-0": 0.34379326427730195,
+        "distance/clutter-1/target-0": 0.20259326427730195,
+        "footprint_gap/clutter-1/target-0": 0.026093264277301936,
+        "distance/clutter-2/target-0": 0.24128434103880989,
+        "footprint_gap/clutter-2/target-0": 0.07827706203381117,
+        "distance/goal/target-0": 1.0754181929583688,
+        "distance/mount/target-0": 1.7501188530241343,
+        "distance/obstacles-0/target-0": 0.20172299186009182,
+        "footprint_gap/obstacles-0/target-0": 0.10109326427730195,
+        "distance/support/target-0": 0.20172299186009182
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-d3b57df383bc5bc8e19f54b6",
+      "scene_version": "sha-1fd882044ef7"
+    },
+    {
+      "environment_id": "env-e98899dd1b9cf6fc6d0c286c",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": 0.021210481438185342,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.21121048143818535,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.4316740428867035,
+        "footprint_gap/clutter-0/target-0": 0.36241048143818533,
+        "distance/clutter-1/target-0": 0.22121048143818534,
+        "footprint_gap/clutter-1/target-0": 0.04471048143818532,
+        "distance/clutter-2/target-0": 0.2571151096262406,
+        "footprint_gap/clutter-2/target-0": 0.08628712042034034,
+        "distance/goal/target-0": 1.0632643137435849,
+        "distance/mount/target-0": 1.7649688447451404,
+        "distance/obstacles-0/target-0": 0.2195674553966276,
+        "footprint_gap/obstacles-0/target-0": 0.11971048143818536,
+        "distance/support/target-0": 0.2195674553966276
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-e98899dd1b9cf6fc6d0c286c",
+      "scene_version": "sha-c9394862048e"
+    },
+    {
+      "environment_id": "env-c514cbc126f7e4f027a20858",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": 0.03127534302722757,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.22127534302722757,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.44172834226908886,
+        "footprint_gap/clutter-0/target-0": 0.37247534302722757,
+        "distance/clutter-1/target-0": 0.23127534302722758,
+        "footprint_gap/clutter-1/target-0": 0.05477534302722756,
+        "distance/clutter-2/target-0": 0.26582397708326044,
+        "footprint_gap/clutter-2/target-0": 0.09190635562217908,
+        "distance/goal/target-0": 1.0567720473133304,
+        "distance/mount/target-0": 1.7730266779428796,
+        "distance/obstacles-0/target-0": 0.22926573540722833,
+        "footprint_gap/obstacles-0/target-0": 0.12977534302722757,
+        "distance/support/target-0": 0.22926573540722833
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-c514cbc126f7e4f027a20858",
+      "scene_version": "sha-cadfcf7323a3"
+    },
+    {
+      "environment_id": "env-d6a1d893c199957333a7df9d",
+      "factor": "separation/clutter-1/target-0",
+      "parameter": 0.05,
+      "changes": [
+        {
+          "entity": "target-0",
+          "field": "xy",
+          "value": [
+            0.24,
+            0.06
+          ]
+        }
+      ],
+      "features": {
+        "distance/clutter-0/target-0": 0.4604345773288535,
+        "footprint_gap/clutter-0/target-0": 0.3912,
+        "distance/clutter-1/target-0": 0.25,
+        "footprint_gap/clutter-1/target-0": 0.07349999999999998,
+        "distance/clutter-2/target-0": 0.2822660137175569,
+        "footprint_gap/clutter-2/target-0": 0.10415704488895601,
+        "distance/goal/target-0": 1.04484448603608,
+        "distance/mount/target-0": 1.7880715869338117,
+        "distance/obstacles-0/target-0": 0.24738633753705963,
+        "footprint_gap/obstacles-0/target-0": 0.1485,
+        "distance/support/target-0": 0.24738633753705963
+      },
+      "scene_key": "f540b61955fd84b3bbc08357",
+      "scene_asset": "desk-eval/env-d6a1d893c199957333a7df9d",
+      "scene_version": "sha-3a13a3c7bf56"
+    }
+  ],
+  "provenance": "Projection of stable live final-capture-01/batch.json at 115f6a9. Only varying physical features retained. No simulation outcomes."
+}
