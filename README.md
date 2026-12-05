@@ -61,3 +61,9 @@ flowchart TD
 ## First end-to-end demo
 
 Capture one desk, generate three layouts, and run the same policy on all three: an unobstructed transfer, a laptop near the arm path, and a tray beyond reach. Show the original capture beside each simulated layout, the expected behavior, the observed outcome and the replay. This proves the pipeline works. Estimating a reliable success rate takes a larger held-out sample.
+
+## Try the desk capture prototype
+
+Open `capture/index.html` in a desktop browser. Select a photo or select a frame from a video, enter the desk dimensions, screen length and lid angle, and click the seven indicated points. Download `workspace.usda` to obtain a metre-scaled, Z-up USD asset with static collision geometry for the desktop, laptop base and screen. The asset origin is at tabletop height at the first marked corner. Align this origin with your scenario before running the arm.
+
+The prototype fits rectangular geometry using a planar perspective transform. Use the laptop footprint at desk level when marking its corners. The base thickness (18 mm), screen thickness (7 mm) and tabletop thickness (30 mm) are approximations. Capture is local and manual; automatic detection, multi-view reconstruction and Antioch runtime validation are pending.
