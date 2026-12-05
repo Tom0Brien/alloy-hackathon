@@ -314,10 +314,13 @@ def ingest_capture(
                 if item.source == "default":  # labelled classes are expected to resolve this way
                     warnings.append(f"{item.path}: no labels; treated as {item.role} from its position")
             block = Block(item.cls or Path(item.path).name, tuple(round(v, 4) for v in box_lo), tuple(round(v, 4) for v in box_hi))
+            # An assembly (a laptop's base and open lid) keeps one box per part: one box around the whole
+            # laptop would be a solid block as tall as the screen over the keyboard.
+            blocks = _part_blocks(stage, item, block.name, capture_to_scene) if item.role in (ROLE_CLUTTER, ROLE_OBSTACLE) else []
             if item.role == ROLE_CLUTTER:
-                clutter.append((item, block))
+                clutter += [(item, b) for b in blocks or [block]]
             elif item.role == ROLE_OBSTACLE:
-                obstacles.append((item, block))
+                obstacles += [(item, b) for b in blocks or [block]]
             elif item.role == "target":
                 targets.append((item, block))
             elif item.role == "goal":
@@ -554,6 +557,24 @@ def _desk_bin_spot(spec_dict, half_x, half_y) -> dict:
     if best is None:
         raise IngestError("no clear spot on the desk for the bin; give bin.center in the sidecar")
     return {"surface": "desk", "center": list(best[1]), "inner_size": [inner, inner]}
+
+
+def _part_blocks(stage: Usd.Stage, item, name: str, capture_to_scene) -> list[Block]:
+    """One scene-frame box per gprim when an item has several (else none: the item's own box is used)."""
+    prim = stage.GetPrimAtPath(item.path)
+    parts = [p for p in Usd.PrimRange(prim) if p.IsA(UsdGeom.Gprim) and p.IsActive()] if prim else []
+    if len(parts) < 2:
+        return []
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.proxy])
+    blocks = []
+    for k, part in enumerate(parts):
+        corners = _box_corners(cache, part)
+        if not corners:
+            continue
+        lo, hi = _aabb([capture_to_scene.Transform(c) for c in corners])
+        if all(hi[i] - lo[i] > 1e-4 for i in range(3)):
+            blocks.append(Block(f"{name}_{k}", tuple(round(v, 4) for v in lo), tuple(round(v, 4) for v in hi)))
+    return blocks
 
 
 def _prior_warnings(entries: list[dict]) -> list[str]:

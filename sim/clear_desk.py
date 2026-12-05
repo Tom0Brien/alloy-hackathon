@@ -1184,6 +1184,14 @@ def clear_desk_mobile(
         """Move the base through waypoints at constant speed, turning toward yaw_goal along the way."""
         nonlocal base_target
         arm_hold = hold_arm()
+        if abs(float(base_target[2])) > math.pi:
+            # PhysX rejects revolute drive targets outside [-2π, 2π], and turns add up over a run. Shift the
+            # yaw joint and its target by whole turns (the same pose) so every turn starts inside [-π, π].
+            shift = wrap_angle(float(base_target[2])) - float(base_target[2])
+            yaw_q = float(robot.get_dof_positions().numpy()[0][base_idx[2]])
+            robot.set_dof_positions(np.array([yaw_q + shift]), dof_indices=[base_idx[2]])
+            base_target = base_target + np.array([0.0, 0.0, shift])
+            robot.set_dof_position_targets(base_target - base_offset, dof_indices=base_idx)
         points = [tuple(base_target[:2]), *[tuple(w) for w in waypoints]]
         total = sum(math.dist(points[k], points[k + 1]) for k in range(len(points) - 1))
         yaw0 = float(base_target[2])
