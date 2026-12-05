@@ -74,6 +74,6 @@ Set `OPENAI_API_KEY=your-key` in a local `.env` file at the repository root (ign
 
 The model estimates desk dimensions, object poses and angles from the selected views. Keep the desk still and move the camera. Multi-view inference estimates geometry without calibrated triangulation. Each predicted part becomes a static box or cylinder collider. Single-view estimates can miss objects, guess occluded surfaces, or misjudge clearance; compare task-critical dimensions with physical measurements before using the scene for evaluation.
 
-The generator renders three views of each candidate and asks the vision model to compare them with the original frames. It applies up to five corrections and reviews the final candidate. The UI shows the exported geometry, review findings, and whether differences remain. A run uses two to seven API requests.
+The generator renders three views of each candidate and asks the vision model to compare them with the original frames. It applies up to 25 corrections and reviews the final candidate. The UI shows the exported geometry, review findings, and whether differences remain. A run uses 2 to 27 API requests.
 
 Connected parts share a USD assembly transform. Move that assembly to relocate the whole object. Each child records its parent and connection type. Laptop lids rotate about their geometric hinge. These are editable static collision assemblies; dynamic joint simulation requires a separate physics setup.

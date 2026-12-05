@@ -12,7 +12,7 @@ from scene_review import render_scene
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(os.environ.get("CAPTURE_PORT", "8765"))
-MAX_CORRECTIONS = 5
+MAX_CORRECTIONS = 25
 FIELDS = ("x", "y", "z", "width", "depth", "height", "yaw", "tilt")
 properties = {key: {"type": "number"} for key in FIELDS}
 properties.update(name={"type": "string"}, shape={"type": "string", "enum": ["box", "cylinder"]})
