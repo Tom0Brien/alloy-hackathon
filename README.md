@@ -133,3 +133,21 @@ flowchart TD
 ## First end-to-end demo
 
 Capture one desk, generate three layouts, and run the same policy on all three: an unobstructed transfer, a laptop near the arm path, and a tray beyond reach. Show the original capture beside each simulated layout, the expected behavior, the observed outcome and the replay. This proves the pipeline works. Estimating a reliable success rate takes a larger held-out sample.
+
+## Try the desk capture prototype
+
+Open `capture/index.html` in a desktop browser. Select a photo or select a frame from a video, enter the desk dimensions, screen length and lid angle, and click the seven indicated points. Download `workspace.usda` to obtain a metre-scaled, Z-up USD asset with static collision geometry for the desktop, laptop base and screen. The asset origin is at tabletop height at the first marked corner. Align this origin with your scenario before running the arm.
+
+The prototype fits rectangular geometry using a planar perspective transform. Use the laptop footprint at desk level when marking its corners. The base thickness (18 mm), screen thickness (7 mm) and tabletop thickness (30 mm) are approximations. Capture is local and manual; automatic detection, multi-view reconstruction and Antioch runtime validation are pending.
+
+### AI-assisted tabletop capture
+
+The capture covers the tabletop surface and the objects it carries. Photograph the outline from above and include an angled view for object heights and laptop lid tilt.
+
+Set `OPENAI_API_KEY=your-key` in a local `.env` file at the repository root (ignored by Git), then run `uv run --with pillow --with numpy python capture/server.py` from the repository and open http://127.0.0.1:8765. The optional `OPENAI_MODEL` variable selects a vision model supporting Responses structured outputs (default `gpt-4.1`). Pick a photo or a walkaround video. For video, the browser samples 20 frames across the clip. On Generate, it sends a numbered contact sheet to select the most overhead usable frame, then includes that full-resolution sampled view first alongside up to five distinct walkaround views. If no overhead view exists it labels the best available layout view. Click **Generate scene** to analyze those views together. Review the returned part names and download one USD scene. For a single-frame comparison, pause the video and select **Use only this frame**. You may supply desk width, depth, or both in centimetres. The selected images and any reference dimensions are submitted; the exported desktop uses the supplied dimensions exactly. API usage is billed to the configured account.
+
+The model estimates desk dimensions, object poses and angles from the selected views. Keep the desk still and move the camera. Multi-view inference estimates geometry without calibrated triangulation. Each predicted part becomes a static box or cylinder collider. Single-view estimates can miss objects, guess occluded surfaces, or misjudge clearance; compare task-critical dimensions with physical measurements before using the scene for evaluation.
+
+The generator renders three views of each candidate and asks the vision model to compare them with the original frames. It applies up to 25 corrections and reviews the final candidate. The UI shows the exported geometry, review findings, and whether differences remain. Scene generation uses 2 to 27 API requests, plus one view-selection request for a new video.
+
+Connected parts share a USD assembly transform. Move that assembly to relocate the whole object. Each child records its parent and connection type. Laptop lids rotate about their geometric hinge. These are editable static collision assemblies; dynamic joint simulation requires a separate physics setup.

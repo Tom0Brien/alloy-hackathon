@@ -1,0 +1,36 @@
+#usda 1.0
+(
+    defaultPrim = "Workspace"
+    upAxis = "Z"
+    metersPerUnit = 1
+)
+def Xform "Workspace"
+{
+    def Cube "Desktop" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        matrix4d xformOp:transform = ((0.8, 0, 0, 0), (0, 1.2, 0, 0), (0, 0, 0.03, 0), (0.4, 0.6, -0.015, 1))
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+        color3f[] primvars:displayColor = [(0.55, 0.41, 0.28)]
+    }
+    def Cube "LaptopBase" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        matrix4d xformOp:transform = ((0.001171130800794895, 0.2702044638658072, 0, 0), (-0.11217397349431289, 0.0004861888420614066, 0, 0), (0, 0, 0.018, 0), (0.6549318147733166, 0.22399548945817893, 0.009, 1))
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+        color3f[] primvars:displayColor = [(0.35, 0.37, 0.4)]
+    }
+    def Cube "LaptopScreen" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        double size = 1
+        matrix4d xformOp:transform = ((0.001171130800794895, 0.2702044638658072, 0, 0), (-0.006893589521178033, 0.000029878466479732182, -0.0012155372436685123, 0), (-0.03472930932893814, 0.00015052513664486438, 0.1969615506024416, 0), (0.5814801733616912, 0.22431384644753208, 0.1164807753012208, 1))
+        uniform token[] xformOpOrder = ["xformOp:transform"]
+        color3f[] primvars:displayColor = [(0.1, 0.13, 0.16)]
+    }
+}
