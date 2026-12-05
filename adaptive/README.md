@@ -1,5 +1,7 @@
 # Adaptive evaluation
 
+The experimental branch documents fixed-policy experiment selection in the [experiment design guide](EXPERIMENTS.md). For generated static distractors, the three-scene owner handoff and live OpenAI commands, see the [enrichment pilot](ENRICHMENT.md).
+
 Use [the capture-to-Antioch handoff](BRIDGE.md) for the current teammate revisions, browser USD and detector JSON inputs, live discovery, pilot preflight and owner commands.
 
 The generator varies one declared factor per environment, always from the trusted baseline. Each batch directory contains full realised scene files and a `batch.json` manifest with IDs, seed, edits, measured features, recipes, designer provenance and rejection counts. A new directory prevents an existing batch being overwritten. The manifest is written last.
@@ -12,7 +14,7 @@ Run both batches and score them with the fixed synthetic evaluator in one comman
 python -m adaptive.examples.demo
 ```
 
-The command prints each batch's failure count and the directory containing the scenes, manifests and feedback. Pass a new directory as the final argument to choose where they are saved.
+The command prints each batch's experimental purpose, selected factors, synthetic failure count and the directory containing the scenes, manifests and feedback. Pass a new directory as the final argument to choose where they are saved.
 
 From the repository root, use Python 3.12. These commands use synthetic inspection outcomes and the offline designer.
 
@@ -22,7 +24,7 @@ python adaptive/examples/fixture_feedback.py batch1/batch.json fixture-feedback.
 python -m adaptive adaptive/examples/inspection.json batch2 --offline --policy-version fixture-v1 --count 200 --seed 18 --previous batch1/batch.json --feedback fixture-feedback.json
 ```
 
-Inspect `batch2/batch.json` for the measured low-success bands, observations per half, revised sampling weights and `previous_condition_report`. The fixed seed makes the sampling difference reproducible. For further rounds pass the immediately preceding manifest and its trial results.
+Inspect `batch2/batch.json` for `experiment.purpose`, the scoped `hypothesis_ledger`, `experimental_findings` and `previous_condition_report`. The fixed seed makes the sampling difference reproducible. For further rounds pass the immediately preceding manifest and its trial results.
 
 With `OPENAI_API_KEY` set, omit `--offline` to invoke the OpenAI API once before sampling. `OPENAI_MODEL` overrides the default. The request contains normalised entities, task, capabilities, scene context, relationships and aggregate observations. An absent key, invalid recipe or API failure selects the labelled deterministic designer. It uses declared capabilities and role words from the task. Both designers obey the same bounds.
 
@@ -56,11 +58,11 @@ Supply a JSON list of trial records or pipeline summary objects. A canonical rec
 {"environment_id":"env-...","policy_version":"controller-v1","status":"completed","success":false,"feasibility":"unknown","reasons":["dropped"],"metrics":{}}
 ```
 
-A pipeline summary can carry `environment_id` at the top level or on each run. New USD exports bind a unique asset name and byte version to every trial, including repeated controls. Unmatched stress records and duplicate simulation run IDs stop feedback intake. Errors, incomplete verdicts and simulator-side jitter leave success unknown. Downstream feasibility labels require a corresponding evidence reference. An explicit infeasible environment is counted separately, and a failure with unknown feasibility retains unknown attribution.
+A pipeline summary can carry `environment_id` at the top level or on each run. New USD exports bind a unique asset name and byte version to every trial, including repeated controls. Unmatched stress records and duplicate simulation run IDs stop feedback intake. Errors, incomplete verdicts and simulator-side jitter leave success unknown. Feasibility requires a structured, independently sourced witness bound to the environment, registered asset version and complete task. An explicit infeasible environment is counted separately, and a failure with unknown feasibility retains unknown attribution.
 
 The default cohort is `adaptive_stress`. Independently sampled, reserved trials can supply `cohort: "representative_held_out"` and a `condition` label. Their attempt-level success rates appear separately and never influence recipes. The caller establishes their sampling provenance. Baseline controls remain part of the stress batch. With no held-out records the corresponding report is empty. Known policy or controller changes are rejected; absent versions limit verification.
 
-Each factor needs six distinct environments with usable outcomes before the two-half comparison. A success-rate difference above 24 percentage points selects a candidate feature band. The manifest records both rates and denominators. These are exploratory associations. Ten percent of slots (rounded up) keep the baseline. For a focused factor, 65 percent of draws target its observed weakness band and the rest explore. If every observed trial for a factor fails, the next recipe narrows toward the baseline. Sample-level stress rates describe the conditions tested.
+The screen compares success fractions across two halves of each observed feature after six distinct scorable layouts. All qualifying and strongly co-moving explanations remain visible. The planner uses the accumulated evidence to choose exploration, a bracket, a discrimination probe, fresh confirmation or diagnosis. Nominal controls occupy the first slot in each group of ten. Stress rates describe the tested conditions.
 
 ## Tests and sources
 

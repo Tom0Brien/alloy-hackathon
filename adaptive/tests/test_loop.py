@@ -33,12 +33,14 @@ class LoopTest(unittest.TestCase):
                                             status="completed", success=not near(e)) for e in first["environments"]])
         findings = discover(first, feedback)
         second = self.generate(adapt_recipes(self.scene, self.recipes, findings))
-        self.assertGreater(sum(map(near, second["environments"])), sum(map(near, first["environments"])))
+        confounded = [f for f in findings.values() if f["status"] == "confounded"]
+        self.assertTrue(confounded)
+        self.assertTrue(all("feature" not in f and len(f["competing_features"]) > 1 for f in confounded))
+        self.assertNotEqual(first["recipes"], second["recipes"])
+        self.assertFalse(any("focus" in r for r in second["recipes"]))
         self.assertEqual(20, sum(not e["changes"] for e in second["environments"]))
         self.assertEqual(self.raw, self.adapter.project([]))
         self.assertEqual(len({e["environment_id"] for e in first["environments"]}), 200)
-        print("Synthetic close-marker condition, same seed:",
-              sum(map(near, first["environments"])), "->", sum(map(near, second["environments"])), "of 200")
 
     def test_attribution_errors_and_held_out(self):
         b = self.generate()
@@ -49,9 +51,9 @@ class LoopTest(unittest.TestCase):
                                    cohort="representative_held_out", condition="ordinary", success=True)])
         report = summarise(b, rows)
         group = next(iter(report["adaptive_stress"].values()))
-        self.assertEqual([group[k] for k in ("failure_attribution_unknown","environment_infeasible",
+        self.assertEqual([group.get(k, 0) for k in ("failure_attribution_unknown","environment_infeasible",
                                              "simulator_error","failure_on_feasible","eligible_attempts")],
-                         [1, 1, 1, 1, 2])
+                         [3, 0, 1, 0, 3])
         self.assertEqual(report["representative_held_out"]["ordinary"]["success_rate"], 1)
         self.assertEqual(discover(b, rows), {})
         with self.assertRaises(ValueError):

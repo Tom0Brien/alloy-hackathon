@@ -12,7 +12,10 @@ from pathlib import Path
 
 from adaptive.core import Scene, digest, number
 from adaptive.spatial import separation_factors
+from adaptive.adapters.enrichment import check_edits, verify_block
+from adaptive.enrichment import bounds_for
 from adaptive.adapters.calibration import calibrated_input, finish_ingest
+from adaptive.adapters import mobility
 
 
 def team_reader(path):
@@ -80,7 +83,7 @@ class SceneAdapter:
         objective = task or raw.get("task") or raw.get("description", "")
         self.scene = Scene(digest([raw, objective, entities, allowed]), objective, entities, allowed,
                            raw.get("relationships", []), raw.get("context", {}))
-        self.scene.capabilities.update(separation_factors(entities, allowed))
+        self.scene.capabilities.update(separation_factors(entities, allowed, endpoint_choices=not self.team))
 
     def capability_issue(self, cap, entities):
         if not isinstance(cap, dict) or cap.get("constraints"):
@@ -112,10 +115,19 @@ class SceneAdapter:
             return "unsupported operation"
 
     def project(self, changes):
+        check_edits(self.scene, changes)
         raw = deepcopy(self.raw)
         for edit in changes:
             key, field, value = edit["entity"], edit["field"], deepcopy(edit["value"])
-            if self.team:
+            if field == "add_obstacle":
+                if self.team:
+                    lo, hi = bounds_for(value)
+                    raw.setdefault("clutter", []).append(dict(name=key, min=lo, max=hi))
+                else:
+                    raw["entities"][key] = value
+            elif field == "xy" and key in getattr(self, "mobility", {}):
+                mobility.project(self, raw, key, value)
+            elif self.team:
                 path = self.paths[key, field]
                 raw[path[0]][path[1]][path[2]] = value
             elif field == "xy":
@@ -133,7 +145,14 @@ class SceneAdapter:
         if raw.get("constraints") or any(e.get("constraints") for e in self.scene.entities.values()):
             raise ValueError("explicit constraints require an adapter that implements them")
         if self.team:
-            spec = self.reader(raw)
+            try:
+                spec = self.reader(raw)
+            except ValueError as exc:
+                if changes and "enrichment_domain" in self.scene.context:
+                    raise ValueError(f"simulator compatibility: {exc}") from exc
+                raise
+            if getattr(self, "mobility", None) and any(edit["field"] == "xy" for edit in changes):
+                capture_stage(self, spec)
             if getattr(self, "round_support", False):
                 # The owner's SceneSpec checks the bounding rectangle of the capture.
                 rx, ry = (v / 2 for v in spec.desk.size)
@@ -175,6 +194,28 @@ def pair(value, positive=False):
         number(n) and (not positive or n > 0) for n in value)
 
 
+def capture_stage(adapter, spec):
+    """Apply realised transforms in the registered frame to a private copy of the captured USD."""
+    from pxr import Gf, Sdf, Usd
+    layer = Sdf.Layer.CreateAnonymous(".usda")
+    layer.TransferContent(adapter.capture_layer)
+    stage = Usd.Stage.Open(layer)
+    stage.GetDefaultPrim().SetCustomDataByKey("task:spec_name", spec.name)
+    for i, prim_path in enumerate(adapter.target_paths):
+        target = stage.GetPrimAtPath(prim_path)
+        translate = target.GetAttribute("xformOp:translate")
+        original = adapter.raw["cans"][i]
+        if list(spec.cans[i].position) != original["position"]:
+            translate.Set(Gf.Vec3d(*spec.cans[i].position, translate.Get()[2]))
+        if spec.cans[i].mass != original["mass"]:
+            target.GetAttribute("physics:mass").Set(spec.cans[i].mass)
+    if getattr(adapter, "mobility", None):
+        moved_target = any(list(can.position) != original["position"] for can, original in
+                           zip(spec.cans, adapter.raw["cans"], strict=True))
+        mobility.apply(adapter, stage, spec, check_all=moved_target)
+    return stage
+
+
 def team_usda_writer(spec_path, adapter):
     """Use the same builder and byte hash as downstream. Import only for USDA exports."""
     root = Path(spec_path).resolve().parents[1]
@@ -189,22 +230,16 @@ def team_usda_writer(spec_path, adapter):
 
     def write(raw, path):
         spec = adapter.reader(raw)
+        new_blocks = spec.clutter[len(adapter.raw.get("clutter", [])):]
         if hasattr(adapter, "capture_layer"):
-            from pxr import Gf, Sdf, Usd
-            layer = Sdf.Layer.CreateAnonymous(".usda")
-            layer.TransferContent(adapter.capture_layer)
-            stage = Usd.Stage.Open(layer)
-            stage.GetDefaultPrim().SetCustomDataByKey("task:spec_name", spec.name)
-            for i, prim_path in enumerate(adapter.target_paths):
-                target = stage.GetPrimAtPath(prim_path)
-                translate = target.GetAttribute("xformOp:translate")
-                original = adapter.raw["cans"][i]
-                if list(spec.cans[i].position) != original["position"]:
-                    translate.Set(Gf.Vec3d(*spec.cans[i].position, translate.Get()[2]))
-                if spec.cans[i].mass != original["mass"]:
-                    target.GetAttribute("physics:mass").Set(spec.cans[i].mass)
+            stage = capture_stage(adapter, spec)
+            if new_blocks:
+                from dataclasses import replace
+                builder.add_blocks(stage, replace(spec, clutter=new_blocks, obstacles=()))
         else:
             stage = builder.build_stage(spec)
+        for block in new_blocks:
+            verify_block(stage, block)
         path.write_bytes(stage.GetRootLayer().ExportToString().encode("utf-8"))
         return dict(scene_asset=f"{runner.ASSET_PREFIX}/{spec.name}", scene_version=builder.scene_version(path))
     return write
@@ -291,6 +326,8 @@ def ingest_adapter(capture, sidecar, spec_path, task, robot=None):
             if any(block.rect_gap(center, half) < 0 for block in adapter.reader(adapter.raw).clutter):
                 raise ValueError("generated bin including rim overlaps protected clutter")
         adapter.validate([])
+    if "movable_clutter" in side.get("adaptive", {}):
+        mobility.configure(adapter, source, stage, side["adaptive"]["movable_clutter"], spec_path)
     return adapter
 
 
@@ -312,6 +349,16 @@ def export_batch(adapter, batch, destination, usda_writer=None):
                 raw["name"] = row["environment_id"]
                 path.write_text(json.dumps(raw, indent=2, allow_nan=False), encoding="utf-8")
                 row.update(usda_writer(raw, path.with_suffix(".usda")))
+                moved = []
+                for edit in row["changes"]:
+                    unit = getattr(adapter, "mobility", {}).get(edit["entity"])
+                    if unit and edit["field"] == "xy":
+                        for index, prim in unit["members"].items():
+                            block = raw["clutter"][index]
+                            moved.append(dict(name=block["name"] + "@" + prim.rsplit("/", 1)[-1],
+                                              prim=prim, min=block["min"], max=block["max"]))
+                if moved:
+                    row["relocated_clutter"] = moved
             else:
                 adapter.write(row["changes"], path)
         (stage / "batch.json").write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")

@@ -241,7 +241,8 @@ class InterfaceTest(unittest.TestCase):
             feedback.write_text(json.dumps(rows))
             generate(source,root/"second",*common,"--previous",root/"first/batch.json","--feedback",feedback)
             second = json.loads((root/"second/batch.json").read_text())
-            self.assertTrue(second["findings"])
+            self.assertTrue(second["experimental_findings"])
+            self.assertTrue(all("feature" in f or "all_failed" in f for f in second["findings"].values()))
             self.assertNotEqual(batch["environments"],second["environments"])
             self.assertEqual(second["previous_condition_report"]["representative_held_out"],{})
             with self.assertRaises(subprocess.CalledProcessError):

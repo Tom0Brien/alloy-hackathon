@@ -31,7 +31,8 @@ def main():
                         str(manifest), str(feedback)], check=True)
         rows = json.loads(feedback.read_text(encoding="utf-8"))
         failures = sum(row["success"] is False for row in rows)
-        print(f"{name}: {failures}/{len(rows)} synthetic failures", flush=True)
+        plan = json.loads(manifest.read_bytes())["experiment"]
+        print(f"{name} {plan['purpose']} {plan['hypotheses']} | {failures}/{len(rows)} synthetic failures", flush=True)
         previous = ["--previous", str(manifest), "--feedback", str(feedback)]
     print(f"Results saved in {out}")
 

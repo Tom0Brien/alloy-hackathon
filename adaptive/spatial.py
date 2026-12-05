@@ -4,7 +4,7 @@ import math
 from itertools import combinations
 
 
-def separation_factors(entities, capabilities):
+def separation_factors(entities, capabilities, *, endpoint_choices=False):
     axes = {}
     for cap in capabilities.values():
         if cap["op"] == "translate":
@@ -22,17 +22,23 @@ def separation_factors(entities, capabilities):
         movable = [k for k in (a,b) if all(v == 0 or i in axes.get(k, {}) for i,v in enumerate(direction))]
         if not movable:
             continue
-        gains = {}
-        low, high = -distance, math.inf
-        for key in movable:
-            sign = 1 if key == a else -1
-            gains[key] = [sign*v/len(movable) for v in direction]
-            for i, gain in enumerate(gains[key]):
-                if gain:
-                    bounds = [x/gain for x in axes[key][i]]
-                    low, high = max(low, min(bounds)), min(high, max(bounds))
-        name = f"separation/{a}/{b}"
-        if low < high and name not in capabilities and name not in factors:
-            factors[name] = dict(op="separation", entity=movable[0], pair=[a,b], gains=gains,
-                                 baseline_distance_m=distance, range=[low, high])
+        choices = [movable]
+        if endpoint_choices and len(movable) == 2:
+            choices.extend([key] for key in movable)
+        for movers in choices:
+            gains = {}
+            low, high = -distance, math.inf
+            for key in movers:
+                sign = 1 if key == a else -1
+                gains[key] = [sign*v/len(movers) for v in direction]
+                for i, gain in enumerate(gains[key]):
+                    if gain:
+                        bounds = [x/gain for x in axes[key][i]]
+                        low, high = max(low, min(bounds)), min(high, max(bounds))
+            name = f"separation/{a}/{b}"
+            if len(movers) < len(movable):
+                name += "/move/" + movers[0]
+            if low < high and name not in capabilities and name not in factors:
+                factors[name] = dict(op="separation", entity=movers[0], pair=[a,b], gains=gains,
+                                     baseline_distance_m=distance, range=[low, high])
     return factors
