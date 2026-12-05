@@ -1,0 +1,89 @@
+#usda 1.0
+(
+    doc = "Hypothetical image back end output: lab bench with an SO-101, a test tube (tagged target), a tray (tagged goal), a mug and a fixed rack."
+    metersPerUnit = 0.01
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Cube "Table"
+    {
+        float3 xformOp:scale = (30, 2, 25)
+        double3 xformOp:translate = (10, -2, -10)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+    }
+
+    def Xform "SO101"
+    {
+        float xformOp:rotateY = -90
+        double3 xformOp:translate = (5, 0, -30)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY"]
+    }
+
+    def Cube "Tube" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI", "PhysicsMassAPI"]
+    )
+    {
+        custom string nines:action = "pick_place"
+        custom string nines:role = "target"
+        float physics:mass = 0.035
+        float xformOp:rotateY = -90
+        float3 xformOp:scale = (5.75, 0.8, 0.8)
+        double3 xformOp:translate = (7.000000000000001, 0.8, -9)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+    }
+
+    def Cube "Tray" (
+        prepend apiSchemas = ["PhysicsCollisionAPI"]
+    )
+    {
+        custom string nines:role = "goal"
+        custom double nines:tolerance_deg = 12
+        custom double nines:tolerance_m = 0.008
+        float xformOp:rotateY = -45
+        float3 xformOp:scale = (7, 0.4, 2.5)
+        double3 xformOp:translate = (22, 0.4, -18)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateY", "xformOp:scale"]
+    }
+
+    def Cylinder "Mug" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI", "MaterialBindingAPI"]
+    )
+    {
+        uniform token axis = "Y"
+        double height = 9
+        rel material:binding:physics = </World/Looks/MugPhysics>
+        float physics:mass = 0.25
+        double radius = 4
+        double3 xformOp:translate = (-7.000000000000001, 4.5, -15)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def "Looks"
+    {
+        def Material "MugPhysics" (
+            prepend apiSchemas = ["PhysicsMaterialAPI"]
+        )
+        {
+            float physics:dynamicFriction = 0.6
+        }
+    }
+
+    def Xform "Rack"
+    {
+        double3 xformOp:translate = (-5, 2.5, -0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Mesh "mesh" (
+            prepend apiSchemas = ["PhysicsCollisionAPI"]
+        )
+        {
+            float3[] extent = [(-2.5, -2.5, -2.5), (2.5, 2.5, 2.5)]
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 4]
+            int[] faceVertexIndices = [0, 1, 3, 2, 4, 5, 7, 6, 0, 1, 5, 4, 2, 3, 7, 6, 0, 2, 6, 4, 1, 3, 7, 5]
+            point3f[] points = [(-2.5, -2.5, -2.5), (-2.5, -2.5, 2.5), (-2.5, 2.5, -2.5), (-2.5, 2.5, 2.5), (2.5, -2.5, -2.5), (2.5, -2.5, 2.5), (2.5, 2.5, -2.5), (2.5, 2.5, 2.5)]
+        }
+    }
+}
+

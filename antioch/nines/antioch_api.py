@@ -21,7 +21,8 @@ INPUTS (dicts, or paths to JSON files). Units: metres, degrees, kg.
       {"name": "ball", "shape": "sphere", "radius": 0.02, ...},
       {"name": "rack", "shape": "box", "size": [...], "xy": [...], "movable": false}]}
 
-2. task  (the defined scenario)
+2. task  (the defined scenario), or "auto" to take it from the USD tags (see usd_import.py). The goal can also be
+   another object or a USD marker: "goal": {"object": "tray"} places it on top of the tray, at the tray's angle.
    {"name": "put the tube in the tray",
     "steps": [{"type": "pick_place", "object": "tube", "goal": {"xy": [0.12, 0.17], "yaw_deg": 45},
                "tolerance": {"pos_m": 0.008, "yaw_deg": 12}}],
@@ -75,6 +76,16 @@ except ImportError:
 REACH_M = 0.42  # beyond this from the base, the SO-101 can't reach the table
 
 
+def resolve_task(task, env):
+    """`task` can be a dict/JSON path, or None / "auto" to use the task tagged in the USD (nines:role)."""
+    if task in (None, "auto", "usd"):
+        if not env.get("task"):
+            raise ValueError("no task given and none tagged in the environment (nines:role target/goal)")
+        print(f"[task] from the environment: {env['task']}")
+        return copy.deepcopy(env["task"])
+    return core.load(task)
+
+
 def load_environment(environment, robot_base=None) -> dict:
     """JSON dict/path as-is; a USD file is converted with usd_import.py (notes are printed)."""
     if isinstance(environment, (str, Path)) and str(environment).lower().endswith((".usd", ".usda", ".usdc")):
@@ -106,7 +117,8 @@ def run_adverse_scenarios(environment, task, adverse, label=None, backend="antio
                           theta=None, repo=None, watch=False, session=None, alloy_dir="alloy_upload",
                           model_path=sp.DEFAULT_MODEL, verbose=True, robot_base=None) -> dict:
     """Run `task` in `environment` once per adverse case (plus the nominal world) and check every outcome."""
-    env, task, cases = load_environment(environment, robot_base), core.load(task), _load_list(adverse)
+    env, cases = load_environment(environment, robot_base), _load_list(adverse)
+    task = resolve_task(task, env)
     label = re.sub(r"[^A-Za-z0-9_-]", "-", label or f"adverse-{time.strftime('%H%M%S')}")
     scene, task_r, warnings, tf = to_robot_frame(env, task)
     if include_nominal and not any(c.get("id") == "nominal" for c in cases):
@@ -200,11 +212,25 @@ def to_robot_frame(env: dict, task: dict):
         o.setdefault("friction", 0.8)
         scene["objects"].append(o)
     task = copy.deepcopy(task)
+    by_name = {o["name"]: o for o in env["objects"]}
+    markers = env.get("markers", {})
     for st in task["steps"]:
         if st["object"] not in names:
             raise ValueError(f"task step uses unknown object {st['object']}")
-        st["goal"]["xy"] = xy(st["goal"]["xy"])
-        st["goal"]["yaw_deg"] = yaw(st["goal"].get("yaw_deg"))
+        g = st["goal"]
+        ref = g.get("object") or g.get("marker")
+        if ref:  # goal = on top of another object (e.g. a tray) or at a marker from the USD
+            src = by_name.get(ref) or markers.get(ref)
+            if src is None:
+                raise ValueError(f"goal refers to unknown object/marker {ref}")
+            g.setdefault("xy", src["xy"])
+            g.setdefault("yaw_deg", src.get("yaw_deg"))
+            if ref in by_name:
+                top = {"box": lambda: src["size"][2], "cylinder": lambda: src["height"],
+                       "sphere": lambda: 2 * src["radius"]}[src["shape"]]()
+                g.setdefault("surface_z", top)
+        g["xy"] = xy(g["xy"])
+        g["yaw_deg"] = yaw(g.get("yaw_deg"))
         obj = next(o for o in scene["objects"] if o["name"] == st["object"])
         for what, p in (("object", obj["xy"]), ("goal", st["goal"]["xy"])):
             r = math.hypot(*p)
@@ -435,7 +461,8 @@ def view_cases(environment, task, adverse, theta=None, include_nominal=True, spe
 
     import mujoco.viewer
 
-    env, task, cases = load_environment(environment, robot_base), core.load(task), _load_list(adverse)
+    env, cases = load_environment(environment, robot_base), _load_list(adverse)
+    task = resolve_task(task, env)
     scene, task_r, warnings, tf = to_robot_frame(env, task)
     if include_nominal and not any(c.get("id") == "nominal" for c in cases):
         cases = [{"id": "nominal"}] + cases
@@ -477,7 +504,7 @@ def view_cases(environment, task, adverse, theta=None, include_nominal=True, spe
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("environment")
-    p.add_argument("task")
+    p.add_argument("task", help='task JSON, or "auto" to use the target/goal tagged in the USD')
     p.add_argument("adverse")
     p.add_argument("--backend", choices=["antioch", "mujoco"], default="antioch")
     p.add_argument("--watch", action="store_true", help="stream to Mission Control (renders every case; slower)")

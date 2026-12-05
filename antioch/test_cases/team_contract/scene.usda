@@ -1,0 +1,196 @@
+#usda 1.0
+(
+    defaultPrim = "Workspace"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+def Xform "Workspace" (
+    customData = {
+        dictionary desk_eval = {
+            string schema = "desk-eval/scene@1"
+            double floor_z = -0.74
+        }
+        dictionary capture = {
+            string id = "t"
+            string tool = "test"
+            string time = "now"
+        }
+    }
+)
+{
+    def Cube "Desktop" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string role = "support"
+            string class = "desk"
+            string instance = "Desktop"
+        }
+    })
+    {
+        double size = 1
+        
+        double3 xformOp:translate = (0.7, 0.35, -0.015)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (1.4, 0.7, 0.03)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_1_red_bull_can_1" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "can"
+            string instance = "red_bull_can_1"
+        }
+    })
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (0.25, 0.15, 0.0675)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.053, 0.053, 0.135)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_2_red_bull_can_2" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "can"
+            string instance = "red_bull_can_2"
+        }
+    })
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (0.6, 0.13, 0.0675)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.053, 0.053, 0.135)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_3_coke_can" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "can"
+            string instance = "coke_can"
+        }
+    })
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (1.12, 0.17, 0.061)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.066, 0.066, 0.122)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_4_coffee_mug" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "mug"
+            string instance = "coffee_mug"
+        }
+    })
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (1.2, 0.52, 0.05)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.09, 0.09, 0.1)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cube "Object_5_notebook" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "notebook"
+            string instance = "notebook"
+        }
+    })
+    {
+        double size = 1
+        
+        double3 xformOp:translate = (0.45, 0.5, 0.006)
+        double xformOp:rotateZ = 8
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.21, 0.297, 0.012)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cylinder "Object_6_water_bottle" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "bottle"
+            string instance = "water_bottle"
+        }
+    })
+    {
+        double radius = 0.5
+        double height = 1
+        uniform token axis = "Z"
+        
+        double3 xformOp:translate = (1.32, 0.58, 0.11)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.07, 0.07, 0.22)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Xform "Assembly_7" (
+        customData = {
+        dictionary semantic = {
+            string class = "laptop"
+            string instance = "laptop_base"
+        }
+    }
+    )
+    {
+    def Cube "Object_7_laptop_base" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "laptop"
+            string instance = "laptop_base"
+        }
+    })
+    {
+        double size = 1
+        
+        double3 xformOp:translate = (0.85, 0.4, 0.009000000000000001)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = 0
+        double3 xformOp:scale = (0.32, 0.22, 0.018000000000000002)
+        
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale"]
+    }
+    def Cube "Object_8_laptop_screen" (prepend apiSchemas = ["PhysicsCollisionAPI"]
+        customData = {
+        dictionary semantic = {
+            string class = "laptop"
+            string instance = "laptop_screen"
+        }
+    })
+    {
+        double size = 1
+        custom rel capture:attachedTo = </Workspace/Assembly_7/Object_7_laptop_base>
+        custom token capture:joint = "hinged"
+        double3 xformOp:translate = (0.85, 0.5066192596079883, 0.018905866657858823)
+        double xformOp:rotateZ = 0
+        double xformOp:rotateX = -15
+        double3 xformOp:scale = (0.32, 0.006999999999999999, 0.21)
+        double3 xformOp:translate:fromHinge = (0, 0, 0.5)
+        uniform token[] xformOpOrder = ["xformOp:translate","xformOp:rotateZ","xformOp:rotateX","xformOp:scale", "xformOp:translate:fromHinge"]
+    }
+    }
+}

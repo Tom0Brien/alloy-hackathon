@@ -1,0 +1,5 @@
+{"desk_height": 0.74,
+ "roles": {"/Workspace/Object_1_red_bull_can_1": "target", "/Workspace/Object_2_red_bull_can_2": "clutter", "/Workspace/Object_3_coke_can": "clutter",
+           "/Workspace/Object_4_coffee_mug": "clutter", "/Workspace/Object_5_notebook": "clutter", "/Workspace/Object_6_water_bottle": "clutter", "/Workspace/Assembly_7": "clutter"},
+ "robot": {"type": "franka_pedestal"},
+ "bin": {"surface": "desk", "center": [0.40, 0.22], "inner_size": [0.22, 0.22]}}

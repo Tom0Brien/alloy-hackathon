@@ -224,7 +224,8 @@ def plan(kin, scene, task, obs, theta=None) -> list[dict]:
         aim = np.array([xyz[0] - th["dx"], xyz[1] - th["dy"], grasp_z(o)])
         above, grasp = kin.grasp_pose(aim, jaw_yaw(o, wrap90(th["yaw_gain"] * yaw + th["yaw_offset_deg"])))
         goal = step["goal"]
-        p_above, p_down = kin.grasp_pose([*goal["xy"], grasp_z(o) + 0.008], jaw_yaw(o, goal.get("yaw_deg")),
+        surface = goal.get("surface_z", 0.0)  # > 0 when the goal is on top of another object (e.g. a tray)
+        p_above, p_down = kin.grasp_pose([*goal["xy"], surface + grasp_z(o) + 0.008], jaw_yaw(o, goal.get("yaw_deg")),
                                          lift=0.06, local=hold_point(kin, o))
         wps += [(above, GRIP_OPEN, 0.5), (grasp, GRIP_OPEN, 0.6), (grasp, GRIP_CLOSED, 0.6),
                 (above, GRIP_CLOSED, 0.6), (p_above, GRIP_CLOSED, 0.9), (p_down, GRIP_CLOSED, 0.6),
@@ -291,7 +292,7 @@ def default_checks(scene, task) -> list[dict]:
         checks.append({"type": "lifted", "object": o["name"], "min_z": rest_z(o) + 0.04})
         checks.append({"type": "at_pose", "object": o["name"], "xy": st["goal"]["xy"],
                        "yaw_deg": st["goal"].get("yaw_deg"), "pos_tol_m": tol.get("pos_m", 0.01),
-                       "yaw_tol_deg": tol.get("yaw_deg", 15.0)})
+                       "yaw_tol_deg": tol.get("yaw_deg", 15.0), "surface_z": st["goal"].get("surface_z", 0.0)})
     for o in scene["objects"]:
         if o.get("movable", True) and o["name"] not in used:
             checks.append({"type": "undisturbed", "object": o["name"], "tol_m": 0.01, "max_tilt_deg": 15.0})
@@ -309,7 +310,7 @@ def evaluate(scene, task, meas) -> dict:
         if c["type"] == "lifted":
             v = 1 + (c["min_z"] - m["max_z"]) / max(c["min_z"] - rest_z(o), 1e-6)
         elif c["type"] == "at_pose":
-            on_table = z < rest_z(o) + 0.005 and tilt < 10
+            on_table = z < c.get("surface_z", 0.0) + rest_z(o) + 0.005 and tilt < 10  # resting, not held
             v = math.hypot(x - c["xy"][0], y - c["xy"][1]) / c["pos_tol_m"]
             if c.get("yaw_deg") is not None and o["shape"] == "box":
                 v = max(v, abs(wrap90(yaw - c["yaw_deg"])) / c["yaw_tol_deg"])

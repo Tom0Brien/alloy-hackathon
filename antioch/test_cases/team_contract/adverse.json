@@ -1,0 +1,3 @@
+{"source": "test", "cases": [
+  {"id": "can-off-by-2cm", "weight": 0.5, "objects": {"red_bull_can_1": {"dx": 0.02, "dy": -0.015}}},
+  {"id": "heavy-slippery-can", "weight": 0.5, "objects": {"red_bull_can_1": {"mass_kg": 0.35, "friction": 0.3}}}]}

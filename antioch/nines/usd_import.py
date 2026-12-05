@@ -24,6 +24,25 @@ What it reads from the USD:
   robot base   a prim whose name contains so101 / robot / arm (or --robot-base x,y,yaw_deg)
   skipped      table, floor, ground, plane, wall, light, camera prims, anything bigger than --max-size,
                and everything under the robot prim
+
+Task tags (optional; on the prim or any parent Xform). With them, antioch_api can take the task from the USD
+(pass "auto" as the task):
+  custom string nines:role = "target"       the object to move          (several targets = several steps)
+  custom string nines:action = "pick_place" on the target (default pick_place)
+  custom string nines:role = "goal"         where it goes: an object (placed on top of it, at its angle)
+                                            or an empty Xform marker (placed on the table there)
+  custom string nines:goal = "tray"         on a target, if there is more than one goal
+  custom double nines:tolerance_m = 0.01    on the goal (default 0.01 m)
+  custom double nines:tolerance_deg = 15    on the goal (default 15 deg)
+  custom string nines:role = "ignore"       leave this prim out
+
+The team's scene contract (docs/scene-interface.md) works too, so the web app's and the pipeline's USDs need no
+extra tags. Roles come from customData task:role, else semantic:role, else the sidecar next to the USD
+(<scene>.ingest.json: "roles" keyed by prim path):
+  target -> target (always movable)    support / floor / visual -> left out    robot_base -> the robot base
+  clutter / obstacle -> ordinary objects (they must stay put)
+  the sidecar's bin.center (no goal prim)  -> a goal marker "goal_bin" for every target
+Names come from customData semantic:instance when present (e.g. red_bull_can_1).
 """
 
 from __future__ import annotations
@@ -38,9 +57,14 @@ SKIP_WORDS = ("table", "floor", "ground", "plane", "wall", "room", "light", "cam
 ROBOT_WORDS = ("so101", "so_101", "so-101", "robot", "arm")
 
 
+TEAM_ROLES = {"target": "target", "goal": "goal", "support": "ignore", "floor": "ignore", "visual": "ignore",
+              "robot_base": "robot", "clutter": "", "obstacle": ""}
+
+
 def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, default_mass=0.05,
-                         default_friction=0.8, robot_prim=None) -> tuple[dict, list[str]]:
-    """Return (environment dict, notes). robot_base = (x, y, yaw_deg) in metres to override the USD."""
+                         default_friction=0.8, robot_prim=None, sidecar=None) -> tuple[dict, list[str]]:
+    """Return (environment dict, notes). robot_base = (x, y, yaw_deg) in metres to override the USD.
+    sidecar: the team's <scene>.ingest.json (default: next to the USD, if present)."""
     from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
 
     stage = Usd.Stage.Open(str(path))
@@ -49,6 +73,17 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
     mpu = UsdGeom.GetStageMetersPerUnit(stage) or 0.01  # USD's default unit is centimetres
     up = UsdGeom.GetStageUpAxis(stage)
     notes = [f"units: {mpu} m per unit, up axis {up}"]
+    side_path = Path(sidecar) if sidecar else Path(path).with_suffix(".ingest.json")
+    side = json.loads(side_path.read_text(encoding="utf-8-sig")) if side_path.exists() else {}
+    side_roles = side.get("roles", {})
+    if side:
+        notes.append(f"sidecar {side_path.name}: {len(side_roles)} role(s)")
+
+    def team_role(q):
+        """The team contract's role for this prim: customData task:role, semantic:role, then the sidecar."""
+        value = q.GetCustomDataByKey("task:role") or q.GetCustomDataByKey("semantic:role") \
+            or side_roles.get(str(q.GetPath()))
+        return None if value is None else TEAM_ROLES.get(str(value), "")
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     bbox = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
 
@@ -69,7 +104,8 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
     robot_path = None
     for prim in stage.Traverse():
         name = prim.GetName().lower()
-        if (robot_prim and str(prim.GetPath()) == robot_prim) or (not robot_prim and any(w in name for w in ROBOT_WORDS)):
+        if (robot_prim and str(prim.GetPath()) == robot_prim) or (not robot_prim and (
+                team_role(prim) == "robot" or any(w in name for w in ROBOT_WORDS))):
             robot_path = prim.GetPath()
             m = cache.GetLocalToWorldTransform(prim)
             rx, ry, _ = to_table(m.ExtractTranslation())
@@ -85,6 +121,29 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
         base = {"xy": [float(robot_base[0]), float(robot_base[1])], "yaw_deg": float(robot_base[2])}
         notes.append(f"robot base from --robot-base: {base}")
 
+    def tag(prim, name):
+        """A nines:* attribute on the prim or the nearest parent that has it."""
+        for q in [prim, *_ancestors(prim)]:
+            a = q.GetAttribute(f"nines:{name}")
+            if a and a.HasAuthoredValue():
+                return a.Get()
+            if name == "role" and team_role(q) is not None:
+                return team_role(q)
+        return None
+
+    markers, roles = {}, {}  # roles: name -> (role, prim) for task building
+    for prim in stage.Traverse():  # goal markers: tagged prims with no geometry of their own
+        if prim.GetTypeName() in ("Xform", "Scope", "") and prim.GetAttribute("nines:role") \
+                and prim.GetAttribute("nines:role").Get() == "goal" \
+                and not any(c.GetTypeName() in ("Cube", "Sphere", "Cylinder", "Capsule", "Cone", "Mesh")
+                            for c in Usd.PrimRange(prim)):
+            m = cache.GetLocalToWorldTransform(prim)
+            gx, gy, _ = to_table(m.ExtractTranslation())
+            mname = re.sub(r"[^A-Za-z0-9_]", "_", prim.GetName()).lower()
+            markers[mname] = {"xy": [round(gx, 4), round(gy, 4)], "yaw_deg": round(heading(m), 2)}
+            roles[mname] = ("goal", prim)
+            notes.append(f"goal marker {prim.GetPath()} -> '{mname}' at {markers[mname]['xy']}")
+
     objects, used = [], set()
     shapes = ("Cube", "Sphere", "Cylinder", "Capsule", "Cone", "Mesh")
     for prim in stage.Traverse():
@@ -95,7 +154,10 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
         if robot_path is not None and p.HasPrefix(robot_path):
             continue
         label = " ".join(str(q.name).lower() for q in p.GetPrefixes())
-        if any(w in label for w in SKIP_WORDS):
+        if tag(prim, "role") == "ignore":
+            notes.append(f"skipped {p} (nines:role = ignore)")
+            continue
+        if any(w in label for w in SKIP_WORDS) and tag(prim, "role") not in ("target", "goal"):
             notes.append(f"skipped {p} (looks like scenery)")
             continue
         m = cache.GetLocalToWorldTransform(prim)
@@ -131,14 +193,18 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
             notes.append(f"skipped {p}: size {[round(d, 3) for d in dims]} m (too big to be a task object)")
             continue
         o["xy"] = [round(cx, 4), round(cy, 4)]
-        name = re.sub(r"[^A-Za-z0-9_]", "_", prim.GetName()).lower() or "object"
-        if name in ("mesh", "geom", "cube", "sphere", "cylinder", "collision", "visual") and p.GetParentPath().name:
+        instance = prim.GetCustomDataByKey("semantic:instance")  # the team contract's object name
+        name = re.sub(r"[^A-Za-z0-9_]", "_", str(instance or prim.GetName())).lower() or "object"
+        if not instance and name in ("mesh", "geom", "cube", "sphere", "cylinder", "collision", "visual") \
+                and p.GetParentPath().name:
             name = re.sub(r"[^A-Za-z0-9_]", "_", p.GetParentPath().name).lower()  # use the parent's name
         base_name, k = name, 2
         while name in used:
             name, k = f"{base_name}_{k}", k + 1
         used.add(name)
         o["name"] = name
+        if tag(prim, "role") in ("target", "goal"):
+            roles[name] = (tag(prim, "role"), prim)
         body = next((q for q in [prim, *_ancestors(prim)] if q.HasAPI(UsdPhysics.RigidBodyAPI)), None)
         if body is not None:
             o["movable"] = True
@@ -146,6 +212,8 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
             o["movable"] = False
         else:
             o["movable"] = max(dims) <= movable_max
+        if tag(prim, "role") == "target":
+            o["movable"] = True  # a target is picked up, even if the capture gave it only a collider
         mass_src = next((q for q in [prim, *_ancestors(prim)] if q.HasAPI(UsdPhysics.MassAPI)), None)
         mass = UsdPhysics.MassAPI(mass_src).GetMassAttr().Get() if mass_src is not None else None
         o["mass_kg"] = round(float(mass), 4) if mass else default_mass
@@ -158,7 +226,36 @@ def environment_from_usd(path, robot_base=None, movable_max=0.30, max_size=0.6, 
         objects.append(o)
     if not objects:
         raise ValueError("no usable objects found in the USD (see notes)")
+    if side.get("bin") and not any(r == "goal" for r, _ in roles.values()):
+        bx, by = (float(v) for v in side["bin"]["center"][:2])  # metres, the USD's (Z-up) frame
+        markers["goal_bin"] = {"xy": [round(bx, 4), round(by, 4)], "yaw_deg": 0.0}
+        roles["goal_bin"] = ("goal", None)
+        notes.append(f"goal marker 'goal_bin' from the sidecar's bin at {markers['goal_bin']['xy']}")
     env = {"source": f"converted from {Path(path).name}", "frame": "usd", "robot_base": base, "objects": objects}
+    if markers:
+        env["markers"] = markers
+    targets = [n for n, (r, _) in roles.items() if r == "target"]
+    goals = [n for n, (r, _) in roles.items() if r == "goal"]
+    if targets:
+        steps = []
+        for t in targets:
+            want = tag(roles[t][1], "goal")
+            g = (str(want).lower() if want else (goals[0] if len(goals) == 1 else None))
+            if g is None or g not in goals:
+                notes.append(f"WARNING: target '{t}' has no unambiguous goal (tag one prim nines:role = goal, "
+                             f"or set nines:goal on the target); goals found: {goals}")
+                continue
+            gp = roles[g][1]
+            step = {"type": str(tag(roles[t][1], "action") or "pick_place"), "object": t,
+                    "goal": {"marker": g} if g in markers else {"object": g},
+                    "tolerance": {"pos_m": float((tag(gp, "tolerance_m") if gp is not None else None) or 0.01),
+                                  "yaw_deg": float((tag(gp, "tolerance_deg") if gp is not None else None) or 15.0)}}
+            steps.append(step)
+            notes.append(f"task step from tags: {step['type']} '{t}' -> '{g}'")
+        if steps:
+            env["task"] = {"name": "; ".join(f"{s_['type']} {s_['object']} -> "
+                                             f"{s_['goal'].get('object') or s_['goal'].get('marker')}" for s_ in steps),
+                           "steps": steps}
     return env, notes
 
 
@@ -186,6 +283,8 @@ def main() -> None:
     for n in notes:
         print(f"  {n}")
     print(f"robot base: {env['robot_base']}")
+    if env.get("task"):
+        print(f"task from tags: {env['task']['name']}")
     for o in env["objects"]:
         dims = o.get("size") or {k: o[k] for k in ("radius", "height") if k in o}
         print(f"  {o['name']:<16} {o['shape']:<8} {dims}  at {o['xy']}  yaw {o['yaw_deg']:+.0f}  "
