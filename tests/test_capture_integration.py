@@ -1,4 +1,4 @@
-"""The capture tool's USD export (capture/objects.js) must stay ingestible by the pipeline."""
+"""The capture tools' shared USD export (capture/usd_export.js) must stay ingestible by the pipeline."""
 
 import json
 import shutil
@@ -20,7 +20,7 @@ def export(tmp_path, meta=META) -> Path:
     if shutil.which("node") is None:
         pytest.skip("node is needed to run the capture tool's exporter")
     usda = subprocess.run(
-        ["node", "tests/export_capture.js", "capture/objects.js", json.dumps(meta)],
+        ["node", "tests/export_capture.js", "capture/usd_export.js", json.dumps(meta)],
         input=RESULT.read_text(), capture_output=True, text=True, check=True,
     ).stdout
     path = tmp_path / "scene.usda"

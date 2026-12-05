@@ -3,11 +3,12 @@ import json
 import math
 import os
 import re
+import subprocess
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 
 from scene_review import geometry_report, separate_loose_items, surfaces
-from server import Handler, ROOT, api_key, ask_vision, desk_reference, laptop_parts, PROMPT, SCHEMA
+from server import Handler, ROOT, api_key, ask_vision, desk_reference, laptop_parts, save_scene, start_run, PROMPT, SCHEMA
 
 PORT = int(os.environ.get("OVERLAY_PORT", "8766"))
 
@@ -57,11 +58,13 @@ def reconstruct(images, reference, key):
 
 class SceneHandler(Handler):
     def do_GET(self):
-        if self.path == "/video.js":
+        shared = {"/video.js", "/usd_export.js", "/pipeline_panel.js"}  # scripts shared with the capture page
+        if self.path.split("?")[0] in shared:
             self.send_response(200)
             self.send_header("Content-Type","text/javascript")
+            self.send_header("Cache-Control","no-store")
             self.end_headers()
-            self.wfile.write((ROOT/"video.js").read_bytes())
+            self.wfile.write((ROOT/self.path.split("?")[0].lstrip("/")).read_bytes())
             return
         super().do_GET()
 
@@ -76,6 +79,8 @@ class SceneHandler(Handler):
             body = json.loads(self.rfile.read(n))
             if self.path == "/check":
                 result = check_scene(body)
+            elif self.path in ("/api/save", "/api/run"):  # hand the edited scene to the evaluation pipeline
+                result = save_scene(body) if self.path == "/api/save" else start_run(body)
             elif self.path == "/generate":
                 images = body["images"]
                 if not isinstance(images,list) or not 1 <= len(images) <= 6 or not all(
@@ -92,7 +97,7 @@ class SceneHandler(Handler):
             self.reply(502, {"error":f"Vision request failed (HTTP {exc.code})."})
         except (URLError, TimeoutError):
             self.reply(502, {"error":"Vision request timed out or could not connect."})
-        except (TypeError, ValueError, KeyError) as exc:
+        except (TypeError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
             self.reply(400, {"error":str(exc)})
 
 

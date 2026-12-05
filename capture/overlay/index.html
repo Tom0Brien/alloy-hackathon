@@ -20,9 +20,17 @@ button{background:#255d4e;color:#fff;border:0;padding:8px 12px;border-radius:6px
 <div id="frames" aria-label="Video frames used for reconstruction"></div></section>
 <aside><h2>Capture</h2><label>Walkaround video or photo<input id="source" type="file" accept="video/*,image/*"></label>
 <div class="numbers"><label>Desk width (cm)<input id="width" type="number" placeholder="Auto" min=".1" step="any"></label><label>Depth (cm)<input id="depth" type="number" placeholder="Auto" min=".1" step="any"></label></div>
+<label>Desk height above the floor (cm)<input id="refHeight" type="number" placeholder="e.g. 74" min="30" max="110" step="any"></label>
 <button id="generate" disabled>Generate 3D scene</button><p id="status" role="status"></p>
 <div id="edit" hidden><h2>Object placement</h2><label>Selected object<select id="selected"></select></label>
 <div class="numbers"><label>X (cm)<input id="x" type="number" step="any"></label><label>Y (cm)<input id="y" type="number" step="any"></label></div>
 <label>Rotation (degrees)<input id="angle" type="number" step="any"></label>
-<p id="issues" role="status"></p><button id="save" disabled>Download USD scene</button></div></aside></div></main>
-<script src="video.js"></script><script src="usd.js"></script><script src="renderer.js"></script><script src="editor.js"></script></body></html>
+<p id="issues" role="status"></p><button id="save" disabled>Download USD scene</button>
+<h2 style="margin-top:16px">Evaluate with a robot</h2>
+<label>Scene name<input id="sceneName" type="text" maxlength="60"></label>
+<label>Robot<select id="robot"><option value="compact_franka">Compact mobile manipulator</option><option value="franka_pedestal">Franka beside the desk</option><option value="ridgeback_franka">Ridgeback + Franka</option></select></label>
+<label>Seeds<input id="seeds" type="number" min="1" max="10" value="1"></label>
+<div class="row"><button id="pipeSave">Save to pipeline</button><button id="pipeRun" class="secondary" disabled>Run on Antioch</button></div>
+<pre id="pipeOut" hidden style="white-space:pre-wrap;font-size:12px;background:#fff;border:1px solid #ccd6ca;padding:8px;max-height:320px;overflow:auto"></pre>
+<video id="pipeVideo" hidden controls style="width:100%;margin-top:8px"></video></div></aside></div></main>
+<script src="video.js"></script><script src="/usd_export.js"></script><script src="/pipeline_panel.js"></script><script src="renderer.js"></script><script src="editor.js"></script></body></html>

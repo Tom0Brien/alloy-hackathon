@@ -72,7 +72,7 @@ function finishCheck({errors,warnings=[]}){
   if(errors.length) messages.push('Export blocked: '+errors.join('. ')+'.');
   if(warnings.length) messages.push('Allowed overhang: '+warnings.join('. ')+'.');
   el('issues').textContent=messages.join(' ') || 'Geometry checks passed.';
-  usd=errors.length?null:objectScene(scene.objects,scene.desk_width_cm,scene.desk_depth_cm,scene.desktop_shape,scene.attachments);
+  blocked=errors.length>0;usd=blocked?null:exportUsd();
   el('save').disabled=!usd;
 }
 el('generate').onclick=async()=>{
@@ -86,6 +86,8 @@ el('generate').onclick=async()=>{
     const result=await post('/generate',{images,reference},controller.signal);
     if(version!==capture)return;
     clearScene();scene=result.scene;groups=groupParts(scene);viewport.bind(scene,result.meshes);
+    captureId='capture-'+new Date().toISOString().replace(/[-:]/g,'').replace(/\..*/,'').replace('T','-');
+    if(!el('sceneName').value)el('sceneName').value=captureId;
     el('selected').replaceChildren(...Array.from(groups.keys(),n=>new Option(n,n)));
     el('edit').hidden=el('tools').hidden=false;el('empty').hidden=true;
     choose(groups.keys().next().value);finishCheck(result);
@@ -146,7 +148,20 @@ canvas.addEventListener('wheel',e=>{if(scene){e.preventDefault();viewport.zoom=M
 el('top').onclick=()=>{viewport.azimuth=0;viewport.elevation=Math.PI/2;redraw();};
 el('orbit').onclick=()=>{viewport.home();redraw();};
 el('save').onclick=()=>{
+  usd=blocked?null:exportUsd();
   if(!usd)return;
   const url=URL.createObjectURL(new Blob([usd],{type:'text/plain'})),a=document.createElement('a');
   a.href=url;a.download='tabletop-edited.usda';a.click();setTimeout(()=>URL.revokeObjectURL(url),5000);
 };
+
+// Export through the shared writer (capture/usd_export.js): labels, desk height and capture metadata.
+let blocked=true, captureId=null;
+function exportUsd(){
+  if(!scene)return null;
+  const height=el('refHeight').value===''?NaN:el('refHeight').valueAsNumber;
+  return objectScene(scene.objects,scene.desk_width_cm,scene.desk_depth_cm,scene.desktop_shape,scene.attachments,{
+    deskHeightCm:height,captureId,time:new Date().toISOString(),
+    tool:'capture/overlay_server.py (3D editor, hand-placed)',accepted:null,revisions:null,
+  });
+}
+attachPipelinePanel(()=>(scene && !blocked ? exportUsd() : null));

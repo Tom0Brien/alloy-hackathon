@@ -13,7 +13,7 @@ echo 'OPENAI_API_KEY=sk-...' > .env                                             
 uv run python capture/server.py                                                               # open http://127.0.0.1:8765
 ```
 
-1. **Capture**: pick a photo or a walkaround video of the desk, enter the desk size if known, and **its height above the floor**. Click **Generate scene**. The vision model reconstructs the tabletop and its objects, and reviews renders against your frames.
+1. **Capture**: in the capture page, or the 3D editor (`uv run python capture/overlay_server.py`, http://127.0.0.1:8766) to drag objects into place before saving, pick a photo or a walkaround video of the desk, enter the desk size if known, and **its height above the floor**. Click **Generate scene**. The vision model reconstructs the tabletop and its objects, and reviews renders against your frames.
 2. **Save to pipeline**: writes `captures/<name>/scene.usda` and validates it with `pipeline ingest`. The panel shows which objects became targets (cans), clutter and obstacles, or why the scene was rejected.
 3. **Run on Antioch**: publishes the scene, runs `scene_check`, then evaluates the chosen robot, and shows the log and the run's video when done. From a terminal:
    `uv run python -m pipeline ingest captures/<name>/scene.usda --robot compact_franka --eval --seeds 3`
@@ -180,12 +180,12 @@ The prototype fits rectangular geometry using a planar perspective transform. Us
 From the repository root, set `OPENAI_API_KEY` in your local `.env` file and start the editor:
 
 ```sh
-uv run --with pillow --with numpy python capture/overlay_server.py
+uv run python capture/overlay_server.py
 ```
 
 Open [the local 3D editor](http://127.0.0.1:8766/), select a walkaround video, and click **Generate 3D scene**. You can enter measured desk dimensions before generating. The editor sends up to six sampled frames together in one vision request. Drag objects on the desk, drag the background to orbit, or use **Top view** for placement. Scene edits and validation run locally.
 
-**Download USD scene** saves the edited poses and attachments. An overhang shows a warning and allows export. Intersecting solids or separated attachment surfaces block export until you adjust the placement.
+**Download USD scene** saves the edited poses and attachments. An overhang shows a warning and allows export. Intersecting solids or separated attachment surfaces block export until you adjust the placement. Enter the **desk height above the floor**, then use **Save to pipeline** and **Run on Antioch**, as on the capture page. Both pages export through `capture/usd_export.js`, so edited scenes carry the same class labels, desk height and capture metadata. The pipeline step is shared too (`capture/pipeline_panel.js`).
 
 ### AI-assisted tabletop capture
 
