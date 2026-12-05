@@ -109,9 +109,28 @@ def empty_ledger(scene_key, task, policy_version, controller_mode=None):
                 experiments=[], confirmations={})
 
 
+def reconsider(ledger, capabilities):
+    """Expose exact capability matches without interpreting free-text hypotheses as evidence."""
+    for key, entry in ledger["hypotheses"].items():
+        if entry["status"] not in {"unsupported", "available_for_testing"}:
+            continue
+        if key in capabilities:
+            entry["prior_limitation"] = entry["rationale"]
+            entry.update(status="untested", rationale="A validated intervention is now available.")
+            continue
+        name = key.removeprefix("proposal/")
+        matches = sorted(k for k, cap in capabilities.items() if name in {k, cap["op"]})
+        if matches:
+            entry.update(status="available_for_testing", executable_factors=matches)
+        elif entry.pop("executable_factors", None) is not None:
+            entry["status"] = "unsupported"
+
+
 def register(ledger, recipes, unsupported=None):
     for r in recipes:
         entry = ledger["hypotheses"].setdefault(r["factor"], {"status": "untested"})
+        if entry["status"] == "unsupported":
+            entry.update(prior_limitation=entry["rationale"], status="untested", rationale=r["rationale"])
         entry.setdefault("rationale", r.get("hypothesis_rationale", r["rationale"]))
         if r.get("hypothesis_feature"):
             entry.setdefault("proposed_feature", r["hypothesis_feature"])
@@ -189,7 +208,7 @@ def update_ledger(batch, feedback, scope):
         ledger["experiments"].append(history)
     findings = {}
     for factor, entry in ledger["hypotheses"].items():
-        if entry["status"] == "unsupported":
+        if entry["status"] in {"unsupported", "available_for_testing"}:
             continue
         samples = [dict(c, parameter=c["factors"][factor]) for c in ledger["conditions"].values()
                    if factor in c["factors"]]

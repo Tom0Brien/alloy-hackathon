@@ -17,7 +17,7 @@ from adaptive.adapters.enrichment import configure as configure_enrichment
 from adaptive.adapters.trajectory import read_successful_reference, restore_reference
 from adaptive.enrichment import add_reference_regions, trace_hits
 from adaptive.core import digest, generate_batch
-from adaptive.evidence import empty_ledger, legacy_findings, register, update_ledger
+from adaptive.evidence import empty_ledger, legacy_findings, reconsider, register, update_ledger
 from adaptive.planner import allocate, recommend, review_suggestion, describe_probe, enrichment_scope
 from adaptive.designer import propose_variations
 from adaptive.report import summarise
@@ -164,6 +164,7 @@ def main():
     else:
         ledger = ledger or empty_ledger(adapter.scene.key, adapter.scene.task, policy, controller_mode)
         register(ledger, [], adapter.unsupported)
+        reconsider(ledger, adapter.scene.capabilities)
         experiment = recommend(adapter.scene, ledger, args.count, args.max_factors)
         if args.enrichment_only:
             enrichment_scope(adapter.scene, experiment, ledger)
@@ -177,6 +178,7 @@ def main():
             review_suggestion(experiment, design.get("receipt", {}).get("experiment_suggestion"), ledger)
         else:
             proposals, design = [], dict(source="no executable variation", reason=experiment["limitations"])
+        reconsider(ledger, adapter.scene.capabilities)
         recipes = allocate(adapter.scene, experiment, proposals, ledger)
         register(ledger, recipes)
 
