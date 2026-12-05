@@ -2,6 +2,9 @@
 
 import importlib.util
 import json
+import hashlib
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,22 +39,48 @@ def generate(*args):
 class InterfaceTest(unittest.TestCase):
     @unittest.skipUnless(USD, "optional OpenUSD bindings required")
     def test_reconstructed_capture_to_followup(self):
-        from pxr import Usd
+        from pxr import Sdf, Usd
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in files(PIPELINE, "pipeline") + files(PIPELINE, "captures/workspace_proto"):
                 extract(PIPELINE, name, root)
-            capture = root/"captures/workspace_proto/workspace.usda"
+            capture = extract(CAPTURE, "examples/workspace.usda", root)
+            side = root/"captures/workspace_proto/workspace.ingest.json"
+            original = capture.read_bytes(), side.read_bytes()
             options = ["--team-spec", root/"pipeline/spec.py", "--offline", "--count", 8,
-                       "--max-factors", 1, "--policy-version", "integration-fixture"]
+                       "--sidecar", side, "--max-factors", 1, "--policy-version", "integration-fixture"]
             generate(capture, root/"one", *options)
             batch = json.loads((root/"one/batch.json").read_text())
             self.assertEqual(len({r["scene_asset"] for r in batch["environments"]}), 8)
+            self.assertEqual(batch["capture"]["inputs"]["scene"]["sha256"], hashlib.sha256(original[0]).hexdigest())
+            control, = (row for row in batch["environments"] if not row["changes"])
+            control_path = root/"one"/(control["environment_id"]+".usda")
+            reference = Usd.Stage.Open(str(control_path))
+            source = Usd.Stage.Open(str(capture))
+            for p in source.Traverse():
+                if p == source.GetDefaultPrim():
+                    continue
+                preserved = reference.GetPrimAtPath("/Scene/Capture/"+p.GetName())
+                self.assertEqual(preserved.GetAppliedSchemas(), p.GetAppliedSchemas())
+                for attr in p.GetAuthoredAttributes():
+                    self.assertEqual(preserved.GetAttribute(attr.GetName()).Get(), attr.Get())
             summaries = []
             for row in batch["environments"]:
                 stage = Usd.Stage.Open(str(root/"one"/(row["environment_id"]+".usda")))
                 self.assertTrue(stage.GetPrimAtPath("/Scene/Capture/LaptopScreen"))
                 self.assertEqual(len([p for p in stage.Traverse() if p.GetCustomDataByKey("task:role") == "target"]), 3)
+                # Restore only the intended edits in memory. All other authored USD must match byte-for-byte.
+                copy = Sdf.Layer.CreateAnonymous(".usda")
+                copy.TransferContent(stage.GetRootLayer())
+                restored = Usd.Stage.Open(copy)
+                restored.GetDefaultPrim().SetCustomDataByKey("task:spec_name", control["environment_id"])
+                for edit in row["changes"]:
+                    self.assertEqual(edit["field"], "xy")
+                    idx = int(edit["entity"].split("-")[-1])
+                    path = f"/Scene/Cans/Can_{idx}"
+                    restored.GetPrimAtPath(path).GetAttribute("xformOp:translate").Set(
+                        reference.GetPrimAtPath(path).GetAttribute("xformOp:translate").Get())
+                self.assertEqual(copy.ExportToString(), reference.GetRootLayer().ExportToString())
                 summaries.append(dict(scene_asset=row["scene_asset"], scene_version=row["scene_version"],
                                       source="integration fixture", policy_version="integration-fixture",
                                       runs=[dict(outcome="failed", results=dict(cans_total=3,cans_cleared=3,
@@ -63,6 +92,43 @@ class InterfaceTest(unittest.TestCase):
             self.assertEqual(second["feedback"]["matched"], 8)
             self.assertTrue(second["findings"])
             self.assertNotEqual(second["recipes"], batch["recipes"])
+            self.assertEqual(original, (capture.read_bytes(), side.read_bytes()))
+
+    @unittest.skipUnless(USD and (os.environ.get("NODE_BINARY") or shutil.which("node")),
+                         "detector JSON bridge requires OpenUSD and Node")
+    def test_current_browser_exporter_to_antioch(self):
+        from pxr import Usd
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in files(PIPELINE, "pipeline"):
+                extract(PIPELINE, name, root)
+            exporter = extract(CAPTURE, "capture/objects.js", root)
+            part = dict(name="probe", shape="cylinder", width=5, depth=5, height=12,
+                        x=35, y=70, z=6, yaw=0, tilt=0)
+            base = dict(part, name="frame", shape="box", x=20, y=30, width=18, depth=12, height=2, z=1)
+            lid = dict(base, name="lid", height=9, depth=1, hinge=[20,25,2], tilt=12)
+            data = dict(desk_width_cm=80, desk_depth_cm=120, objects=[part,base,lid],
+                        attachments=[dict(child="lid",parent="frame",kind="hinged")],
+                        accepted=False, review=["fixture review"], revisions=2, preview="unused")
+            capture = root/"detector.json"
+            capture.write_text(json.dumps(data))
+            capture.with_suffix(".ingest.json").write_text(json.dumps(dict(desk_height=0.74,
+                roles={"/Workspace/Object_1_probe":"target"})))
+            generate(capture, root/"batch", "--team-spec", root/"pipeline/spec.py", "--capture-exporter", exporter,
+                     "--node", os.environ.get("NODE_BINARY", "node"), "--offline", "--count", 4, "--max-factors", 1)
+            batch = json.loads((root/"batch/batch.json").read_text())
+            self.assertEqual(batch["capture"]["cans"][0]["from"], "/Workspace/Object_1_probe")
+            self.assertEqual(batch["capture"]["cans"][0]["position"], [-0.05,0.1])
+            self.assertEqual(batch["capture"]["detector_review"], dict(accepted=False, review=["fixture review"], revisions=2))
+            for row in batch["environments"]:
+                stage = Usd.Stage.Open(str(root/"batch"/(row["environment_id"]+".usda")))
+                prim = stage.GetPrimAtPath("/Scene/Capture/Assembly_2/Object_3_lid")
+                self.assertEqual(prim.GetAttribute("capture:joint").Get(), "hinged")
+                dest, = prim.GetRelationship("capture:attachedTo").GetTargets()
+                self.assertTrue(stage.GetPrimAtPath(dest))
+                self.assertEqual(prim.GetAttribute("xformOp:rotateX").Get(), 12)
+            subprocess.run([sys.executable, "-m", "adaptive.examples.antioch_pilot", root/"batch/batch.json",
+                            "--pipeline-root", root], check=True, capture_output=True)
 
     def test_round_desktop_keeps_pedestal_fixed(self):
         from adaptive.adapters.capture import DetectionAdapter

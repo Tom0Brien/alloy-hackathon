@@ -81,6 +81,10 @@ def join_team_results(batch, rows):
         if run_id:
             run_ids.add(run_id)
         binding = row.get("scene_asset"), row.get("scene_version")
+        if any(binding) and not all(binding):
+            raise ValueError("incomplete result binding: supply both scene_asset and scene_version")
+        if row.get("source") == "Antioch fixed-policy run" and not all(binding):
+            raise ValueError("owner result is missing the published asset and version")
         if not all(binding):
             continue
         matches = by_asset.get(binding, [])

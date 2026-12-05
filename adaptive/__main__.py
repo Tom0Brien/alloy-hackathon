@@ -2,6 +2,9 @@
 
 import argparse
 import json
+import hashlib
+import subprocess
+import tempfile
 from time import perf_counter
 from pathlib import Path
 
@@ -25,6 +28,9 @@ def main():
     parser.add_argument("--team-spec", help="trusted path to the current pipeline/spec.py")
     parser.add_argument("--also-usda", action="store_true", help="also run the team's local SceneSpec USD builder")
     parser.add_argument("--sidecar", help="team reconstruction ingest metadata for USD input")
+    parser.add_argument("--robot", help="owner's robot binding for reconstruction ingest, e.g. compact_franka")
+    parser.add_argument("--capture-exporter", type=Path, help="trusted capture/objects.js for detector JSON to simulation")
+    parser.add_argument("--node", default="node", help="Node executable for the upstream JavaScript exporter")
     parser.add_argument("--task")
     parser.add_argument("--policy-version", help="identifier of the fixed evaluator policy")
     parser.add_argument("--seed", type=int, default=1)
@@ -37,9 +43,13 @@ def main():
     parser.add_argument("--previous", help="previous batch.json")
     parser.add_argument("--feedback", nargs="+", help="one or more canonical result files or pipeline summaries")
     args = parser.parse_args()
+    if args.robot and not args.team_spec:
+        parser.error("--robot requires --team-spec for reconstruction ingest")
+    if args.capture_exporter and (not args.team_spec or Path(args.scene).suffix.lower() != ".json"):
+        parser.error("--capture-exporter requires detector JSON and --team-spec")
     if Path(args.scene).suffix.lower() in {".usda", ".usd", ".usdc", ".usdz"}:
         if args.team_spec:
-            adapter = ingest_adapter(args.scene, args.sidecar, args.team_spec, args.task)
+            adapter = ingest_adapter(args.scene, args.sidecar, args.team_spec, args.task, args.robot)
             args.also_usda = True
         else:
             if args.sidecar:
@@ -48,8 +58,34 @@ def main():
     else:
         raw = read(args.scene)
         if "objects" in raw and "desk_width_cm" in raw:
-            adapter = DetectionAdapter(raw, args.task)
+            if args.team_spec:
+                if not args.capture_exporter:
+                    parser.error("simulation export needs --capture-exporter path/to/capture/objects.js or the downloaded USDA")
+                source = Path(args.scene)
+                side = Path(args.sidecar) if args.sidecar else source.with_suffix(".ingest.json")
+                with tempfile.TemporaryDirectory() as tmp:
+                    usd = Path(tmp) / source.with_suffix(".usda").name
+                    bridge = Path(__file__).parent / "adapters/detector_export.js"
+                    try:
+                        rendered = subprocess.check_output([args.node, bridge, args.capture_exporter, source])
+                    except FileNotFoundError:
+                        parser.error("Node is required for detector JSON export. Set --node or use the downloaded USDA.")
+                    usd.write_bytes(rendered)
+                    adapter = ingest_adapter(usd, side if side.exists() or args.sidecar else None, args.team_spec, args.task,
+                                             args.robot)
+                review = {k: raw[k] for k in ("accepted", "review", "revisions") if k in raw}
+                adapter.scene.context["detector_review"] = review
+                adapter.capture_report["detector_review"] = review
+                for key, path in (("detector_json", source), ("exporter", args.capture_exporter)):
+                    adapter.capture_report["inputs"][key] = dict(name=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                args.also_usda = True
+            else:
+                if args.sidecar:
+                    parser.error("--sidecar requires --team-spec")
+                adapter = DetectionAdapter(raw, args.task)
         else:
+            if args.capture_exporter or args.sidecar or args.robot:
+                parser.error("reconstruction options require a capture USD or detector JSON")
             adapter = SceneAdapter(raw, reader=team_reader(args.team_spec) if args.team_spec else None,
                                    task=args.task)
     if bool(args.previous) != bool(args.feedback):

@@ -2,9 +2,49 @@
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
+
+
+def check_stage(usd, spec):
+    from pxr import Usd, UsdGeom, UsdPhysics, UsdUtils
+    layers, assets, missing = UsdUtils.ComputeAllDependencies(str(usd))
+    if len(layers) != 1 or assets or missing:
+        raise ValueError(f"{usd.name}: single-file asset push requires a self-contained scene")
+    stage = Usd.Stage.Open(str(usd))
+    root = stage.GetDefaultPrim()
+    if (not root or root.GetCustomDataByKey("task:spec_name") != spec.name
+            or UsdGeom.GetStageUpAxis(stage) != "Z" or UsdGeom.GetStageMetersPerUnit(stage) != 1):
+        raise ValueError(f"{usd.name}: scene identity or frame mismatch")
+    roles = {}
+    for prim in stage.Traverse():
+        role = prim.GetCustomDataByKey("task:role")
+        if role:
+            roles.setdefault(role, []).append(prim)
+    if any(len(roles.get(role, [])) != 1 for role in ("support", "goal", "robot_base")):
+        raise ValueError(f"{usd.name}: missing or ambiguous task role")
+    if roles["robot_base"][0].GetCustomDataByKey("task:robot") != spec.robot.type:
+        raise ValueError(f"{usd.name}: robot binding mismatch")
+    for role in ("support", "clutter", "obstacle", "goal"):
+        for obj in roles.get(role, []):
+            if not any(p.HasAPI(UsdPhysics.CollisionAPI) for p in Usd.PrimRange(obj)):
+                raise ValueError(f"{usd.name}: missing collision geometry at {obj.GetPath()}")
+    targets = sorted(roles.get("target", []), key=lambda p: p.GetCustomDataByKey("task:index"))
+    if [p.GetCustomDataByKey("task:index") for p in targets] != list(range(len(spec.cans))):
+        raise ValueError(f"{usd.name}: target index mismatch")
+    cache = UsdGeom.XformCache()
+    for prim, can in zip(targets, spec.cans, strict=True):
+        cylinder = UsdGeom.Cylinder(prim)
+        bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default"]).ComputeWorldBound(prim).ComputeAlignedRange()
+        size = bounds.GetSize()
+        actual = [*cache.GetLocalToWorldTransform(prim).ExtractTranslation(), *size,
+                  prim.GetAttribute("physics:mass").Get()]
+        expected = [*can.position, spec.desk.height + can.height / 2, 2*can.radius, 2*can.radius, can.height, can.mass]
+        if (not cylinder or not prim.HasAPI(UsdPhysics.CollisionAPI) or not prim.HasAPI(UsdPhysics.RigidBodyAPI)
+                or not all(a is not None and math.isclose(a, b, abs_tol=1e-6) for a, b in zip(actual, expected, strict=True))):
+            raise ValueError(f"{usd.name}: target physics or world pose mismatch at {prim.GetPath()}")
 
 
 def main():
@@ -16,7 +56,7 @@ def main():
     folder = args.batch.resolve().parent
     root = args.pipeline_root.resolve()
     sys.path.insert(0, str(root))
-    from pipeline.__main__ import evaluate
+    from pipeline.__main__ import ASSET_PREFIX, evaluate
     from pipeline.build_scene import scene_version
     from pipeline.spec import load_spec
 
@@ -26,13 +66,14 @@ def main():
         key = row["environment_id"]
         spec = load_spec(folder / f"{key}.json")
         usd = folder / f"{key}.usda"
-        if (key != spec.name or row["scene_asset"].split("/")[-1] != key
+        if (key != spec.name or row["scene_asset"] != f"{ASSET_PREFIX}/{key}"
                 or scene_version(usd) != row["scene_version"]):
             raise ValueError(f"export binding mismatch for {key}")
+        check_stage(usd, spec)
         jobs.append((key, spec.scenario, usd, row["scene_asset"], row["scene_version"]))
     if len(jobs) != len({job[0] for job in jobs}):
         raise ValueError("duplicate environment ID")
-    print(f"Verified {len(jobs)} scene specs, USD hashes and scenario bindings.")
+    print(f"Verified {len(jobs)} standalone USDs, hashes, task roles, robot bindings and target poses/colliders.")
     if not args.dispatch:
         return
 

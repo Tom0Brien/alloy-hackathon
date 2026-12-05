@@ -75,10 +75,10 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
     recipes = previous or defaults
     if not offline and os.environ.get("OPENAI_API_KEY"):
         try:
-            response = request(dict(task=scene.task, entities=scene.entities, capabilities=scene.capabilities,
-                                       baseline_features=measure(scene.entities),
-                                       relationships=scene.relationships, context=scene.context,
-                                       previous=previous, observations=findings, maximum_factors=max_factors))
+            payload = dict(task=scene.task, entities=scene.entities, capabilities=scene.capabilities,
+                           baseline_features=measure(scene.entities), relationships=scene.relationships,
+                           context=scene.context, previous=previous, observations=findings, maximum_factors=max_factors)
+            response = request(payload)
             suggestions, receipt = response if isinstance(response, tuple) else (response, {})
             selected = {}
             for item in suggestions:
@@ -112,4 +112,4 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
         recipe.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property", "pair", "gains"}})
     return recipes, dict(source=source, reason=reason,
                          model=os.environ.get("OPENAI_MODEL", "gpt-5-mini") if source == "OpenAI" else None,
-                         receipt=receipt)
+                         receipt=receipt, **({"input": payload} if source == "OpenAI" else {}))

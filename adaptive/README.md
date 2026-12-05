@@ -1,5 +1,7 @@
 # Adaptive evaluation
 
+Use [the capture-to-Antioch handoff](BRIDGE.md) for the current teammate revisions, browser USD and detector JSON inputs, live discovery, pilot preflight and owner commands.
+
 The generator varies one declared factor per environment, always from the trusted baseline. Each batch directory contains full realised scene files and a `batch.json` manifest with IDs, seed, edits, measured features, recipes, designer provenance and rejection counts. A new directory prevents an existing batch being overwritten. The manifest is written last.
 
 ## Run a local feedback loop

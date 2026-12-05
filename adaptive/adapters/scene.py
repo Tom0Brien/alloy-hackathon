@@ -1,6 +1,7 @@
 """Normalise and project scene documents. Only this adapter knows the desk spec."""
 
 import json
+import hashlib
 import runpy
 import tempfile
 import sys
@@ -130,7 +131,16 @@ class SceneAdapter:
         if raw.get("constraints") or any(e.get("constraints") for e in self.scene.entities.values()):
             raise ValueError("explicit constraints require an adapter that implements them")
         if self.team:
-            self.reader(raw)
+            spec = self.reader(raw)
+            if getattr(self, "round_support", False):
+                # The owner's SceneSpec checks the bounding rectangle of the capture.
+                rx, ry = (v / 2 for v in spec.desk.size)
+                footprints = [(can.position, (can.radius, can.radius)) for can in spec.cans]
+                if spec.bin.surface == "desk":
+                    footprints.append((spec.bin.center, spec.bin.outer_half_extent()))
+                for (x, y), (a, b) in footprints:
+                    if ((abs(x) + a) / rx)**2 + ((abs(y) + b) / ry)**2 > 1:
+                        raise ValueError("target or goal footprint exceeds elliptical support")
             return
         # The semantic adapter models axis-aligned footprints on a declared support.
         occupants = [(k, e) for k, e in raw.get("entities", {}).items() if "support" in e]
@@ -175,24 +185,38 @@ def team_usda_writer(spec_path, adapter):
             for i, prim_path in enumerate(adapter.target_paths):
                 target = stage.GetPrimAtPath(prim_path)
                 translate = target.GetAttribute("xformOp:translate")
-                z = translate.Get()[2]
-                translate.Set(Gf.Vec3d(*spec.cans[i].position, z))
-                target.GetAttribute("physics:mass").Set(spec.cans[i].mass)
+                original = adapter.raw["cans"][i]
+                if list(spec.cans[i].position) != original["position"]:
+                    translate.Set(Gf.Vec3d(*spec.cans[i].position, translate.Get()[2]))
+                if spec.cans[i].mass != original["mass"]:
+                    target.GetAttribute("physics:mass").Set(spec.cans[i].mass)
         else:
             stage = builder.build_stage(spec)
-        path.write_text(stage.GetRootLayer().ExportToString())
+        path.write_bytes(stage.GetRootLayer().ExportToString().encode("utf-8"))
         return dict(scene_asset=f"{runner.ASSET_PREFIX}/{spec.name}", scene_version=builder.scene_version(path))
     return write
 
 
-def ingest_adapter(capture, sidecar, spec_path, task):
+def ingest_adapter(capture, sidecar, spec_path, task, robot=None):
     """Keep the teammate's flattened capture as the source of geometry for every trial."""
-    from pxr import Sdf, Usd
+    from pxr import Sdf, Usd, UsdGeom, UsdUtils
+    capture = Path(capture).resolve()
+    _, _, missing = UsdUtils.ComputeAllDependencies(str(capture))
+    if missing:
+        raise ValueError(f"missing capture asset dependencies: {list(missing)}")
     sys.path.insert(0, str(Path(spec_path).resolve().parents[1]))
     try:
-        from pipeline.ingest import ingest_capture
+        from pipeline import ingest
+        if Path(ingest.__file__).resolve().parents[1] != Path(spec_path).resolve().parents[1]:
+            raise ValueError("a different pipeline checkout is already imported")
+        metadata = Path(sidecar) if sidecar else capture.with_suffix(".ingest.json")
+        if sidecar or metadata.exists():
+            name = json.loads(metadata.read_text(encoding="utf-8-sig")).get("name")
+            if name is not None and (not isinstance(name, str) or not name or Path(name).name != name
+                                     or name in {".", ".."} or ":" in name):
+                raise ValueError("sidecar name must be a local scene name")
         with tempfile.TemporaryDirectory() as tmp:
-            result = ingest_capture(capture, sidecar=sidecar, out_dir=tmp)
+            result = ingest.ingest_capture(capture, sidecar=sidecar, out_dir=tmp, robot=robot)
             report = json.loads(result.report_path.read_text())
             adapter = SceneAdapter(report["spec"], reader=team_reader(spec_path), task=task)
             adapter.capture_layer = Sdf.Layer.CreateAnonymous(".usda")
@@ -205,9 +229,38 @@ def ingest_adapter(capture, sidecar, spec_path, task):
     if [i for i, _ in targets] != list(range(len(report["spec"]["cans"]))):
         raise ValueError("capture target indices disagree with derived spec")
     adapter.target_paths = [path for _, path in targets]
-    adapter.scene.context.update(capture_metadata=report["capture_metadata"], warnings=result.warnings)
+    source = Usd.Stage.Open(str(capture))
+    bound_targets = [Sdf.Path(can["from"]) for can in report["cans"] if can["from"] != "sidecar"]
+    for prim in source.Traverse():
+        attachment = prim.GetRelationship("capture:attachedTo")
+        if attachment and attachment.GetTargets():
+            endpoints = [prim.GetPath(), *attachment.GetTargets()]
+            if any(p.HasPrefix(t) or t.HasPrefix(p) for p in endpoints for t in bound_targets):
+                raise ValueError(f"attached target at {prim.GetPath()}: downstream cylinder replacement would break its joint")
+    for obj in report["objects"]:
+        prim = source.GetPrimAtPath(obj["path"])
+        obj["prim_type"] = prim.GetTypeName()
+        if obj["role"] == "support":
+            adapter.round_support = prim.IsA(UsdGeom.Cylinder)
+        attachment = prim.GetRelationship("capture:attachedTo")
+        if attachment:
+            obj["attached_to"] = [str(path) for path in attachment.GetTargets()]
+            obj["joint"] = prim.GetAttribute("capture:joint").Get()
+    for i, target in enumerate(report["cans"]):
+        adapter.scene.entities[f"target-{i}"]["source"] = target["from"]
+    adapter.scene.context.update(capture_metadata=report["capture_metadata"], warnings=result.warnings,
+                                 robot=report["spec"].get("robot"), scenario=report["scenario"],
+                                 objects=report["objects"], frame=report["frame"], scale_check=report["scale_check"],
+                                 target_physics="Evaluation cylinders. Mass may be a simulator default.")
     adapter.scene.key = digest([adapter.scene.key, adapter.capture_layer.ExportToString()])
-    adapter.capture_report = {k:report[k] for k in ("frame", "scale_check", "warnings", "objects", "cans", "capture_metadata")}
+    adapter.capture_report = {k:report[k] for k in ("scenario", "frame", "scale_check", "warnings", "objects", "cans", "capture_metadata")}
+    adapter.capture_report["inputs"] = {}
+    for key, file in (("scene", capture), ("sidecar", report["sidecar"])):
+        if file:
+            path = Path(file)
+            adapter.capture_report["inputs"][key] = dict(name=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    if adapter.round_support:
+        adapter.validate([])
     return adapter
 
 

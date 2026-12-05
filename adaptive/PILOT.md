@@ -1,5 +1,7 @@
 # Fixed-policy capture pilot
 
+The [current handoff](BRIDGE.md) includes the latest tested simulator revision and ready-to-run archive. The example below documents the earlier prototype experiment and the matched-budget comparison.
+
 Run the commands from the generator checkout in PowerShell with Python 3.12. Use the pipeline owner's configured Python environment for dispatch. Local generation and preflight use OpenUSD. Only the explicit owner dispatch command requests Antioch compute.
 
 ## 1. Prepare eight environments locally
