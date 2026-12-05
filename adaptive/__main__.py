@@ -1,5 +1,6 @@
 """Generate a local batch or refine it with feedback. Never dispatches simulation."""
 
+from copy import deepcopy
 import argparse
 import json
 import hashlib
@@ -12,7 +13,9 @@ from adaptive.adapters.feedback import join_team_results, normalise_feedback
 from adaptive.adapters.scene import SceneAdapter, export_batch, team_reader, team_usda_writer, ingest_adapter
 from adaptive.adapters.usda import CaptureAdapter
 from adaptive.adapters.capture import DetectionAdapter
-from adaptive.core import discover, generate_batch
+from adaptive.core import generate_batch
+from adaptive.evidence import empty_ledger, legacy_findings, register, update_ledger
+from adaptive.planner import allocate, recommend, review_suggestion, describe_probe
 from adaptive.designer import propose_variations
 from adaptive.report import summarise
 
@@ -92,6 +95,7 @@ def main():
         parser.error("--previous and --feedback must be supplied together")
     previous, findings, audit, report = None, {}, {}, {}
     policy, controller_mode = args.policy_version, None
+    ledger = None
     if args.previous:
         batch = read(args.previous)
         if batch["scene_key"] != adapter.scene.key:
@@ -105,16 +109,22 @@ def main():
         if len(versions) > 1 or len(modes) > 1:
             parser.error("fixed policy or controller mode changed across the evaluation")
         policy, controller_mode = next(iter(versions), None), next(iter(modes), None)
+        for row in scope:
+            if ((policy and not row.get("policy_version")) or (controller_mode and not row.get("controller_mode"))):
+                row["binding_issue"] = "fixed policy version or controller mode is missing"
         matched = sum(row["environment_id"] in ids for row in feedback)
         if not matched or len(scope) != len(feedback):
             parser.error("unmatched feedback: supply the correct manifest, asset version or explicit environment ID")
         audit = dict(received=len(feedback), matched=matched, source_files=[Path(p).name for p in args.feedback],
                      sources=sorted({r["source"] for r in scope}))
-        findings = discover(batch, feedback)
+        scope_key = dict(scene_key=adapter.scene.key, task=adapter.scene.task,
+                         policy_version=policy, controller_mode=controller_mode)
+        ledger, findings = update_ledger(batch, feedback, scope_key)
         report = summarise(batch, feedback)
+    experiment = None
     if args.reuse_design:
         frozen = read(args.reuse_design)
-        if args.previous or frozen["scene_key"] != adapter.scene.key or frozen.get("findings"):
+        if args.previous or frozen["scene_key"] != adapter.scene.key or frozen.get("findings") or frozen.get("feedback"):
             parser.error("comparison requires an initial design for the same scene")
         if policy and frozen.get("policy_version") != policy:
             parser.error("comparison policy differs from initial design")
@@ -122,16 +132,42 @@ def main():
         recipes = frozen["recipes"]
         design = dict(source="frozen initial randomisation", original=frozen["designer"])
     else:
-        recipes, design = propose_variations(adapter.scene, findings, previous, offline=args.offline,
-                                             require_openai=args.require_openai, max_factors=args.max_factors)
+        ledger = ledger or empty_ledger(adapter.scene.key, adapter.scene.task, policy, controller_mode)
+        register(ledger, [], adapter.unsupported)
+        experiment = recommend(adapter.scene, ledger, args.count, args.max_factors)
+        if experiment["eligible_factors"]:
+            # Keep the request receipt immutable even when allocation annotates the final plan.
+            proposals, design = propose_variations(adapter.scene, findings, previous, offline=args.offline,
+                require_openai=args.require_openai, max_factors=experiment["maximum_factors"],
+                experiment=deepcopy(experiment), hypotheses={k: {f: v for f, v in entry.items() if f != "environment_ids"}
+                                                            for k, entry in ledger["hypotheses"].items()})
+            register(ledger, proposals)
+            review_suggestion(experiment, design.get("receipt", {}).get("experiment_suggestion"), ledger)
+        else:
+            proposals, design = [], dict(source="no executable variation", reason=experiment["limitations"])
+        recipes = allocate(adapter.scene, experiment, proposals, ledger)
+        register(ledger, recipes)
+
     start = perf_counter()
     batch = generate_batch(adapter.scene, recipes, args.seed, args.count, adapter.validate,
-                           initial=not (args.previous or args.reuse_design))
+                           initial=not (args.previous or args.reuse_design), experiment=experiment,
+                           seen=ledger["conditions"] if ledger else (),
+                           blocked=[key for key, c in ledger["conditions"].items()
+                                    if any(a["outcome"] == "environment_infeasible" for a in c["attempts"].values())
+                                    and not any(a["outcome"] == "successes" for a in c["attempts"].values())]
+                           if ledger else ())
     seconds = perf_counter() - start
-    batch["generation"] = dict(valid=args.count, geometry_rejected=sum(batch["rejections"].values()),
-                               valid_fraction=args.count / (args.count + sum(batch["rejections"].values())),
-                               environments_per_second=args.count / seconds, seconds=seconds)
-    batch.update(designer=design, findings=findings, feedback=audit, previous_condition_report=report,
+    valid, rejected = len(batch["environments"]), sum(batch["rejections"].values())
+    batch["generation"] = dict(valid=valid, geometry_rejected=rejected,
+                               valid_fraction=valid / (valid + rejected) if valid + rejected else None,
+                               environments_per_second=valid / seconds, seconds=seconds)
+    if experiment is not None:
+        experiment["realised_budget"] = valid
+        if valid < args.count:
+            experiment["limitations"].append("The requested budget could not be filled with eligible valid conditions.")
+        describe_probe(experiment, batch["environments"])
+        batch.update(experiment=experiment, hypothesis_ledger=ledger)
+    batch.update(designer=design, findings=legacy_findings(findings), experimental_findings=findings, feedback=audit, previous_condition_report=report,
                  policy_version=policy, controller_mode=controller_mode, task=adapter.scene.task,
                  capabilities=adapter.scene.capabilities, unsupported=adapter.unsupported)
     if hasattr(adapter, "capture_report"):
@@ -140,7 +176,8 @@ def main():
         parser.error("--also-usda requires SceneSpec input and --team-spec")
     writer = team_usda_writer(args.team_spec, adapter) if args.also_usda else None
     export_batch(adapter, batch, args.out, writer)
-    print(json.dumps(dict(environments=args.count, designer=design, findings=findings, unsupported=adapter.unsupported)))
+    print(json.dumps(dict(environments=valid, designer=design, findings=batch["findings"],
+                          experiment_purpose=experiment["purpose"] if experiment else None, unsupported=adapter.unsupported)))
 
 
 if __name__ == "__main__":

@@ -121,20 +121,38 @@ def initial_slots(scene, recipes, count):
     return plan
 
 
-def generate_batch(scene, recipes, seed, count, validate, *, initial=False):
+def baseline_value(scene, edit):
+    entity = scene.entities[edit["entity"]]
+    return entity["xy"] if edit["field"] == "xy" else entity["properties"][edit["field"]]
+
+
+def generate_batch(scene, recipes, seed, count, validate, *, initial=False, experiment=None, seen=(), blocked=()):
     """validate(changes) checks the projected baseline and raises ValueError on rejection."""
-    if count < 1 or not recipes:
+    from adaptive.evidence import condition_key
+
+    if count < 1 or (not recipes and experiment is None):
         raise ValueError("positive count and at least one supported recipe required")
     for recipe in recipes:
         check_recipe(scene, recipe)
     validate([])
     rng = random.Random(seed)
     rows, rejected = [], Counter()
-    slots = initial_slots(scene, recipes, count) if initial else {}
+    slots = initial_slots(scene, recipes, count) if (initial or experiment) and recipes else {}
+    occupied, forbidden = set(seen), set(blocked)
+    exhausted = []
+    comparison = (experiment or {}).get("comparison")
+    repeats = (experiment or {}).get("repeats", [])
+    varied_index = 0
     missed_endpoints = []
     for index in range(count):
-        # A trusted control every ten slots; targeted draws retain unconditional exploration.
+        # Keep a nominal control in the first slot of each group of ten.
         control = index % 10 == 0
+        if experiment and not recipes:
+            break
+        arm = varied_index % 2
+        repeat = repeats[varied_index % len(repeats)] if repeats else None
+        if not control:
+            varied_index += 1
         weights = [r.get("weight", 1) for r in recipes]
         planned = slots.get(index)
         recipe = None
@@ -142,12 +160,16 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False):
             recipe = planned[0] if planned else rng.choices(recipes, weights=weights)[0]
         band = recipe.get("focus") if recipe and rng.random() < 0.65 else None
         for attempt in range(120):
-            if attempt >= 80 and not control:
+            if not experiment and attempt >= 80 and not control:
                 # Fall back to valid exploration when the sampled band cannot be realised.
                 recipe = rng.choices(recipes, weights=weights)[0]
                 band = None
             factor = recipe["factor"] if recipe else None
-            if planned and attempt < 40:
+            if repeat is not None and not control:
+                value = repeat
+            elif experiment and not initial and not control:
+                value = rng.uniform(*recipe["range"])
+            elif planned and attempt < 40:
                 value = planned[2] if attempt == 0 and planned[2] is not None else rng.uniform(*planned[1])
             else:
                 value = rng.uniform(*recipe["range"]) if recipe else None
@@ -155,82 +177,74 @@ def generate_batch(scene, recipes, seed, count, validate, *, initial=False):
             features = measure(entities)
             if recipe:
                 features["parameter"] = value
+            if comparison and not control:
+                low, high = comparison["bands"][arm]
+                if not low <= features.get(comparison["feature"], math.inf) <= high:
+                    continue
+            if experiment:
+                key = condition_key(changes)
+                if key in forbidden or (not control and repeat is None and key in occupied):
+                    continue
+                if not control and all(edit["value"] == baseline_value(scene, edit) for edit in changes):
+                    continue
             if band and not band["low"] <= features.get(band["feature"], math.inf) <= band["high"]:
                 continue
             try:
                 validate(changes)
             except ValueError as exc:
                 rejected[str(exc)] += 1
-                if planned and attempt == 0 and planned[2] is not None:
+                if initial and planned and attempt == 0 and planned[2] is not None:
                     missed_endpoints.append(dict(factor=factor, value=value, reason=str(exc)))
                 continue
             env_id = "env-" + digest([scene.key, changes, seed, index])
             rows.append(dict(environment_id=env_id, factor=factor, parameter=value, changes=changes,
                              features=features, scene_key=scene.key))
+            if experiment:
+                occupied.add(key)
+                if comparison and not control:
+                    rows[-1]["comparison_arm"] = arm
             break
         else:
+            if experiment:
+                exhausted.append(index)
+                continue
             raise ValueError(f"could not generate valid instance {index}: {dict(rejected)}")
     return dict(seed=seed, scene_key=scene.key, recipes=deepcopy(recipes), environments=rows,
                 rejections=dict(rejected), sampling="boundary_stratified" if initial else "procedural",
-                rejected_endpoints=missed_endpoints)
+                rejected_endpoints=missed_endpoints, **({"unfilled_slots": exhausted} if experiment else {}))
 
 
 def discover(batch, feedback):
-    """Contrast two halves of each observed feature within a factor, once per environment."""
-    by_id = {row["environment_id"]: row for row in batch["environments"]}
-    outcomes = {}
-    policies = set()
-    for result in feedback:
-        key, success = result["environment_id"], result["success"]
-        if result.get("cohort", "adaptive_stress") != "adaptive_stress" or result.get("feasibility") == "infeasible":
-            continue
-        if key not in by_id or result["status"] != "completed" or type(success) is not bool:
-            continue
-        policies.add((result.get("policy_version"), result.get("controller_mode")))
-        outcomes.setdefault(key, set()).add(success)
+    """Screen matched observations. Multiple co-moving features remain explicitly unresolved."""
+    from adaptive.evidence import update_ledger
+
+    policies = {(r.get("policy_version"), r.get("controller_mode")) for r in feedback
+                if r.get("cohort", "adaptive_stress") == "adaptive_stress" and r["status"] == "completed"}
     if len(policies) > 1:
         raise ValueError("supply feedback for one policy version at a time")
-    findings = {}
-    for recipe in batch["recipes"]:
-        factor = recipe["factor"]
-        obs = [(by_id[k]["features"], next(iter(v))) for k, v in outcomes.items()
-               if len(v) == 1 and by_id[k]["factor"] == factor]
-        if len(obs) < 6:
-            continue
-        if not any(success for _, success in obs):
-            findings[factor] = {"all_failed": len(obs)}
-            continue
-        best_gap = 0.24
-        for feature in sorted(set.intersection(*(set(f) for f, _ in obs))):
-            ordered = sorted((f[feature], success) for f, success in obs)
-            split = len(ordered) // 2
-            left, right = ordered[:split], ordered[split:]
-            if left[-1][0] == right[0][0]:
-                continue
-            rates = [sum(s for _, s in group) / len(group) for group in (left, right)]
-            gap = abs(rates[0] - rates[1])
-            if gap > best_gap:
-                group = left if rates[0] < rates[1] else right
-                findings[factor] = dict(feature=feature, low=group[0][0], high=group[-1][0],
-                                        success_rates=rates, counts=[len(left), len(right)])
-                best_gap = gap
-    return findings
+    policy, mode = next(iter(policies), (None, None))
+    scope = dict(scene_key=batch["scene_key"], task=batch.get("task"), policy_version=policy, controller_mode=mode)
+    _, findings = update_ledger(batch, feedback, scope)
+    return {key: result for key, result in findings.items() if result["conditions"] >= 6}
 
 
 def adapt_recipes(scene, recipes, findings):
+    """Compatibility entry point for callers without a persistent ledger."""
     adapted = deepcopy(recipes)
     for recipe in adapted:
         cap = check_recipe(scene, recipe)
-        finding = findings.get(recipe["factor"])
-        if not finding:
-            continue
         recipe.pop("focus", None)
+        finding = findings.get(recipe["factor"], {})
         if "all_failed" in finding:
             neutral = 1 if cap["op"] == "scale_property" else 0
-            recipe["range"] = [(v + neutral) / 2 for v in recipe["range"]]
+            lo, hi = recipe["range"]
+            nearest = min(hi, max(lo, neutral))
+            recipe["range"] = [(v + nearest) / 2 for v in (lo, hi)]
             recipe["weight"] = 0.5
-        else:
-            recipe["weight"] = 2
-            recipe["focus"] = finding
+        elif finding.get("status") == "confounded":
+            recipe["experiment_purpose"] = "discriminate"
+            recipe["competing_features"] = finding["competing_features"]
+        elif finding.get("bracket"):
+            recipe["range"] = list(finding["bracket"])
         check_recipe(scene, recipe)
     return adapted

@@ -50,7 +50,8 @@ def screen(conditions):
             data.append((condition, mean(outcomes), len(outcomes)))
     successes = sum(round(rate * n) for _, rate, n in data)
     failures = sum(n for _, _, n in data) - successes
-    summary = dict(conditions=len(data), successes=successes, failures=failures, outcomes=dict(totals),
+    summary = dict(conditions=len(data), insufficient_conditions=len(data) < MIN_CONDITIONS,
+                   successes=successes, failures=failures, outcomes=dict(totals),
                    mixed_conditions=sum(0 < rate < 1 for _, rate, _ in data))
     if not data:
         return dict(summary, status="inconclusive" if totals else "untested")
@@ -111,7 +112,9 @@ def empty_ledger(scene_key, task, policy_version, controller_mode=None):
 def register(ledger, recipes, unsupported=None):
     for r in recipes:
         entry = ledger["hypotheses"].setdefault(r["factor"], {"status": "untested"})
-        entry.setdefault("rationale", r["rationale"])
+        entry.setdefault("rationale", r.get("hypothesis_rationale", r["rationale"]))
+        if r.get("hypothesis_feature"):
+            entry.setdefault("proposed_feature", r["hypothesis_feature"])
         entry["operation"] = {k: r[k] for k in ("op", "entity", "axis", "property", "gains", "pair") if k in r}
     for key, reason in (unsupported or {}).items():
         ledger["hypotheses"].setdefault(key, dict(status="unsupported", rationale=reason, operation=None))
@@ -135,7 +138,7 @@ def update_ledger(batch, feedback, scope):
                       for a in c["attempts"].values() if a["run_id"]}
     anonymous = Counter()
     sources = set(ledger.get("sources", []))
-    recent = Counter()
+    recent, nominal = Counter(), Counter()
     for row in feedback:
         if row.get("cohort", "adaptive_stress") != "adaptive_stress" or row.get("environment_id") not in envs:
             continue
@@ -152,9 +155,11 @@ def update_ledger(batch, feedback, scope):
         if (scope["policy_version"] and row.get("policy_version") != scope["policy_version"]):
             outcome = "unscored"
         recent[outcome] += 1
+        if not env["factor"]:
+            nominal[outcome] += 1
         attempt = dict(environment_id=env["environment_id"], scene_version=env.get("scene_version"),
                        source=source, outcome=outcome, observed_success=row.get("success"), feasibility=row.get("feasibility"),
-                       factor=env["factor"], run_id=row.get("run_id"),
+                       factor=env["factor"], run_id=row.get("run_id"), binding_issue=row.get("binding_issue"),
                        evidence=row.get("feasibility_evidence"), evidence_issues=row.get("evidence_issues", []))
         # Without a run ID identical rows in one import are distinguishable, replay is idempotent.
         uid = row.get("run_id")
@@ -175,7 +180,7 @@ def update_ledger(batch, feedback, scope):
         ledger["confirmations"].setdefault(confirmation["factor"], {})[key] = confirmation
     history = dict(purpose=plan.get("purpose", "explore"), factors=[r["factor"] for r in batch["recipes"]],
                    environment_ids=list(envs))
-    history["outcomes_received"] = dict(recent)
+    history.update(outcomes_received=dict(recent), nominal_outcomes=dict(nominal))
     if plan.get("subject"):
         history["subject"] = plan["subject"]
     if plan.get("requested_contrast"):
@@ -247,7 +252,7 @@ def evaluate_confirmation(plan, envs, ledger, prior):
         direction = (rates[1] - rates[0]) * declaration["expected_sign"]
         if direction > MIN_GAP:
             status = "supported_by_fresh_confirmation"
-        elif direction <= 0:
+        elif direction < -MIN_GAP:
             status = "contradicted"
     return dict(factor=factor, declaration=declaration, counts=counts, success_rates=rates, status=status)
 

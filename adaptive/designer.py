@@ -30,6 +30,16 @@ def openai_plan(payload):
                              "rationale": {"type": "string"}}}
     schema = {"type": "object", "additionalProperties": False, "required": ["recipes"],
               "properties": {"recipes": {"type": "array", "items": recipe}}}
+    if "experiment" in payload:
+        recipe["required"].append("hypothesis_feature")
+        recipe["properties"]["hypothesis_feature"] = {"type": "string", "enum": sorted(set(payload["baseline_features"]) | {"parameter"})}
+        schema["required"].append("experiment_suggestion")
+        schema["properties"]["experiment_suggestion"] = {
+            "type": "object", "additionalProperties": False,
+            "required": ["purpose", "rationale", "unsupported_mechanisms"],
+            "properties": {"purpose": {"type": "string", "enum": ["explore", "bracket", "discriminate", "confirm", "diagnose"]},
+                           "rationale": {"type": "string"},
+                           "unsupported_mechanisms": {"type": "array", "items": {"type": "string"}}}}
     request = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions",
         headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"], "Content-Type": "application/json"},
@@ -47,7 +57,11 @@ def openai_plan(payload):
                  "factor automatically changes the named pair's planar centre distance along their original line. "
                  "Negative values bring them closer. Consider it when the task depends on clearance or approach. "
                  "Footprint gaps are horizontal box approximations. Preserve exploration. Findings "
-                 "are associations. Prefer one high-information factor for a small pilot. Explain which "
+                 "are associations. Rank distinct executable interventions from experiment.eligible_factors when supplied. "
+                 "Identify the measurable feature each proposed mechanism would affect. Use parameter if the "
+                 "mechanism has no direct measurement. Use the ledger to suggest a purpose and explain the information gained. Identify "
+                 "unavailable interventions separately. Treat competing explanations and feasibility as unresolved "
+                 "unless independently established. Do not assert that other features stay fixed. Explain which "
                  "measurable relationship each edit probes and why it matters for this task. Do not infer "
                  "physical measurements."},
                 {"role": "user", "content": json.dumps(payload, allow_nan=False)},
@@ -59,12 +73,22 @@ def openai_plan(payload):
     message = reply["choices"][0]["message"]
     if message.get("refusal"):
         raise ValueError("model refused the recipe request")
-    return json.loads(message["content"])["recipes"], {
-        "completion_id": reply.get("id"), "response_model": reply.get("model"), "usage": reply.get("usage")}
+    parsed = json.loads(message["content"])
+    receipt = dict(completion_id=reply.get("id"), response_model=reply.get("model"), usage=reply.get("usage"))
+    if "experiment" in payload:
+        advice = parsed["experiment_suggestion"]
+        if (advice["purpose"] not in {"explore", "bracket", "discriminate", "confirm", "diagnose"}
+                or not isinstance(advice["rationale"], str) or not advice["rationale"].strip()
+                or not isinstance(advice["unsupported_mechanisms"], list)
+                or not all(isinstance(item, str) for item in advice["unsupported_mechanisms"])
+                or any("hypothesis_feature" not in r for r in parsed["recipes"])):
+            raise ValueError("malformed experiment suggestion")
+        receipt["experiment_suggestion"] = advice
+    return parsed["recipes"], receipt
 
 
 def propose_variations(scene, findings=None, previous=None, *, offline=False, require_openai=False,
-                       max_factors=None, request=openai_plan):
+                       max_factors=None, request=openai_plan, experiment=None, hypotheses=None):
     findings = findings or {}
     defaults = factor_recipes(scene)
     if not defaults:
@@ -78,12 +102,19 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
             payload = dict(task=scene.task, entities=scene.entities, capabilities=scene.capabilities,
                            baseline_features=measure(scene.entities), relationships=scene.relationships,
                            context=scene.context, previous=previous, observations=findings, maximum_factors=max_factors)
+            if experiment is not None:
+                payload.update(experiment=experiment, hypothesis_ledger=hypotheses or {})
             response = request(payload)
             suggestions, receipt = response if isinstance(response, tuple) else (response, {})
             selected = {}
             for item in suggestions:
                 recipe = {k: item[k] for k in ("factor", "range", "rationale")}
                 check_recipe(scene, recipe)
+                if "hypothesis_feature" in item:
+                    feature = item["hypothesis_feature"]
+                    if feature != "parameter" and feature not in payload["baseline_features"]:
+                        raise ValueError("unavailable hypothesis measurement")
+                    recipe["hypothesis_feature"] = feature
                 if recipe["factor"] in selected:
                     raise ValueError("duplicate factor")
                 selected[recipe["factor"]] = recipe
@@ -91,7 +122,7 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
                 raise ValueError("empty model proposal")
             # Keep empirically supported factors available even if the model omits one.
             for recipe in recipes:
-                finding = findings.get(recipe["factor"])
+                finding = None if experiment is not None else findings.get(recipe["factor"])
                 if finding and "all_failed" in finding:
                     selected[recipe["factor"]] = recipe
                 elif finding:
@@ -105,8 +136,9 @@ def propose_variations(scene, findings=None, previous=None, *, offline=False, re
     if max_factors is not None:
         if max_factors < 1:
             raise ValueError("maximum factors must be positive")
-        recipes = sorted(recipes, key=lambda r: r["factor"] not in findings)[:max_factors]
-    recipes = adapt_recipes(scene, recipes, findings)
+        if experiment is None:
+            recipes = sorted(recipes, key=lambda r: r["factor"] not in findings)[:max_factors]
+    recipes = adapt_recipes(scene, recipes, {} if experiment is not None else findings)
     for recipe in recipes:
         cap = scene.capabilities[recipe["factor"]]
         recipe.update({k: v for k, v in cap.items() if k in {"op", "entity", "axis", "property", "pair", "gains"}})
