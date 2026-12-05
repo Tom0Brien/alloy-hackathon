@@ -69,11 +69,41 @@ def evaluate(asset: str, version: str, seeds: int, jitter: float, timeout: str) 
             client.scenario.download(invocation_id=submission.invocation_id, output=out_dir)
         except Exception as error:  # noqa: BLE001 - the summary is still useful without artifacts
             print(f"warning: artifact download failed: {error}", file=sys.stderr)
+    for r in runs:
+        r["video"] = ensure_video(out_dir / r["run_id"])
     summary = {"scene_asset": asset, "scene_version": version, "invocation_id": submission.invocation_id, "runs": runs}
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
     print_table(runs)
     print(f"summary {out_dir / 'summary.json'}")
     return summary
+
+
+def ensure_video(run_dir: Path) -> str | None:
+    """Return the run's MP4, encoding it from ``video_frames.zip`` with local ffmpeg when needed."""
+    import shutil
+    import subprocess
+    import tempfile
+    import zipfile
+
+    video = run_dir / "video.mp4"
+    frames = run_dir / "video_frames.zip"
+    if video.exists():
+        return str(video)
+    if not frames.exists():
+        return None
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        print(f"warning: install ffmpeg to turn {frames} into an MP4", file=sys.stderr)
+        return None
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(frames) as archive:
+        archive.extractall(tmp)
+        fps = (Path(tmp) / "fps.txt").read_text().strip()
+        subprocess.run(
+            [ffmpeg, "-y", "-loglevel", "error", "-framerate", fps, "-i", str(Path(tmp) / "frame_%05d.jpg"),
+             "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)],
+            check=True,
+        )
+    return str(video)
 
 
 def print_table(runs: list[dict]) -> None:
@@ -82,6 +112,8 @@ def print_table(runs: list[dict]) -> None:
         cleared = f"{r['cans_cleared']}/{r['cans_total']}" if r["cans_total"] is not None else "-"
         failures = ",".join(f or "-" for f in r["failures"]) or (r["error"] or "-")
         print(f"{r['seed'] or '-':>4}  {r['outcome']:<10} {cleared:>7}  {failures:<38} {r['run_id']}")
+        if r.get("video"):
+            print(f"      video {r['video']}")
     total = sum(r["cans_total"] or 0 for r in runs)
     cleared = sum(r["cans_cleared"] or 0 for r in runs)
     print(f"\ncans cleared: {cleared}/{total} across {len(runs)} run(s)")
