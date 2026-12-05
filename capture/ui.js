@@ -18,13 +18,13 @@ function selectFrame(source,w,h) {
   const scale=Math.min(1,1600/w);
   view.width=frame.width=Math.round(w*scale);view.height=frame.height=Math.round(h*scale);
   frame.getContext('2d').drawImage(source,0,0,frame.width,frame.height);
-  points=[];view.hidden=false;draw();
+  points=[];view.hidden=false;draw();resetDetection(true);
 }
 el('file').onchange=()=>{
   const file=el('file').files[0]; if (!file) return;
   video.pause();video.removeAttribute('src');video.load();URL.revokeObjectURL(mediaUrl);
   const url=mediaUrl=URL.createObjectURL(file);
-  points=[];view.hidden=true;el('save').disabled=el('undo').disabled=true;
+  resetDetection(false);points=[];view.hidden=true;el('save').disabled=el('undo').disabled=true;
   const isVideo=file.type.startsWith('video/');
   el('clip').hidden=!isVideo;
   el('status').textContent=isVideo?'Choose a video frame.':'Loading photo…';

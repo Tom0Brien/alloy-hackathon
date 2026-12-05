@@ -67,3 +67,9 @@ Capture one desk, generate three layouts, and run the same policy on all three: 
 Open `capture/index.html` in a desktop browser. Select a photo or select a frame from a video, enter the desk dimensions, screen length and lid angle, and click the seven indicated points. Download `workspace.usda` to obtain a metre-scaled, Z-up USD asset with static collision geometry for the desktop, laptop base and screen. The asset origin is at tabletop height at the first marked corner. Align this origin with your scenario before running the arm.
 
 The prototype fits rectangular geometry using a planar perspective transform. Use the laptop footprint at desk level when marking its corners. The base thickness (18 mm), screen thickness (7 mm) and tabletop thickness (30 mm) are approximations. Capture is local and manual; automatic detection, multi-view reconstruction and Antioch runtime validation are pending.
+
+### AI-assisted object capture
+
+Set `OPENAI_API_KEY=your-key` in a local `.env` file at the repository root (ignored by Git), then run `python3 capture/server.py` from the repository and open http://127.0.0.1:8765. The optional `OPENAI_MODEL` variable selects a vision model supporting Responses structured outputs (default `gpt-4.1`). Pick a photo or freeze a video frame, click **Generate scene from image**, and the browser downloads the generated USD file. You may supply desk width, depth, or both in centimetres. The frame and any reference dimensions are submitted; the exported desktop uses the supplied dimensions exactly. API usage is billed to the configured account.
+
+The model estimates desk dimensions, object poses and angles from the image. Each predicted part becomes a static box or cylinder collider. Single-view estimates can miss objects, guess occluded surfaces, or misjudge clearance; compare task-critical dimensions with physical measurements before using the scene for evaluation.
