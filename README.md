@@ -148,6 +148,75 @@ The robot's own head and wrist views look down on surfaces the walkaround only s
 angles, so their textures stretch. That is where an image model (`--enhance-backend gemini`) or a
 GPU reconstruction pays off most.
 
+### High-fidelity path: photogrammetry + instance lifting + photographic backdrop
+
+```bash
+uv pip install -e ".[colmap,collision,instances]"
+micromamba create -p third_party/mvs -c conda-forge openmvs   # or set REALSIM_OPENMVS=<bin dir>
+realsim all IMG_2125.MOV --run runs/desk_hq --backend photogrammetry --no-agent --res 480x360 --fps 15
+python -c "from realsim.project import Run; from realsim.render.replay import replay; \
+  replay(Run.at('runs/desk_hq'), 'pick_can', video='IMG_2125.MOV')"
+```
+
+![real video vs twin, same camera path](docs/desk_hq_replay.jpg)
+
+*Left: the iPhone video. Right: the MuJoCo twin rendered from the same camera pose (the Google Robot's
+head is visible at the back left).*
+
+![Google Robot picking the Red Bull can](docs/desk_hq_robot.jpg)
+
+*The Google Robot picks the Red Bull can and places it 3.9 cm from the target, with nothing else
+disturbed. The observer viewpoint is chosen by ray-casting a ring of candidate views for clear lines of
+sight to the robot and its target, preferring directions the video was filmed from.*
+
+The earlier CPU path guessed depth one frame at a time (MiDaS) and fused it in a TSDF. Single-image
+depth is never consistent enough between frames for sharp geometry, so the desk came out blobby and
+the textures were smeared. Three changes fix this:
+
+1. **Multi-view stereo instead of single-image depth (`recon/photogrammetry.py`).** COLMAP SfM runs on
+   120 keyframes at 1920 px. OpenMVS then densifies, meshes and textures the result (seam levelling
+   is off: the conda build's leveller blackens faces). The output is one textured mesh of about 390k
+   faces with a 4K atlas, and it is used directly as the MuJoCo visual. Per-frame depth is rendered
+   from that mesh, so every later stage (alignment, segmentation, enhancement, validation) gets
+   consistent geometry. On IMG_2125, COLMAP registered 120/120 frames at 0.66 px, and OpenMVS
+   produced 1.79M dense points. Screens, keyboards, stickers and can labels are readable.
+2. **Semantic instances lifted to 3D (`recon/instances.py`, `scene/segment.py`).** YOLOv8x-seg masks
+   on every second keyframe are lifted onto mesh vertices with a depth z-test. Detections of the
+   same object are associated across frames by class and 3D centroid, and the result is trimmed to
+   the vertices most views agree on. Each object takes its class prior (role, graspability, mass).
+   Round classes get an upright-cylinder fit, with the height taken where the mesh column above the
+   axis ends. Geometric clusters with no detection become static clutter.
+3. **A photographic room instead of a grey void (`scene/backdrop.py`).** MVS cannot match white walls,
+   carpet or glass, and people walk through the shot. A room box is fitted where the dense points
+   stop (floor at z = 0, four walls, a ceiling). Each of its texels takes the per-channel median of
+   every frame that sees it unoccluded, using the mesh's rendered depth as the z-test. The median
+   removes most transient people and glare. The MVS mesh is kept only on and around the desk.
+
+Measured against the video at its own camera poses (`realsim validate`):
+
+| | PSNR | SSIM |
+|---|---|---|
+| COLMAP + MiDaS + TSDF (before) | 14.6 dB | 0.41 |
+| + OpenMVS photogrammetry | 15.0 dB | 0.59 |
+| + photographic backdrop | 17.1 dB | 0.63 |
+
+`render/replay.py` re-renders a rollout along the phone's own smoothed camera path, next to the real
+video. This is the most direct visual check of how faithful the twin is.
+
+Honest limits on this video:
+- Transparent bottles and the tops of cans are poorly reconstructed (MVS has nothing to match on a
+  clear bottle).
+- Overlapping cylinder colliders from mask bleed made some objects unstable. Autofix now freezes
+  anything that still moves after its fixes, so the robot's scene starts calm. The agent loop is the
+  place to give those objects better colliders.
+- People who stood still for the whole capture survive the median and appear in the backdrop.
+- Close-up onboard views (especially the wrist camera looking straight down onto a can) still show
+  photogrammetry artefacts. `scene/backdrop.py` has an experimental `refine_cylinder` (photo-consistency
+  search over the axis) plus `textured_cylinder` (median-of-views can skin), but they are not wired in
+  yet: the axis is still off by a centimetre or two, so the skin picks up desk colour.
+- The Red Bull can's collider was set by hand (agent-style `scene.json` edit) to a 6 cm square box,
+  because two parallel fingers hold a box more stably than the 9 cm fitted cylinder.
+
 ## Real capture (GPU)
 
 ```bash
