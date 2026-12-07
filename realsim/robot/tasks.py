@@ -1,0 +1,203 @@
+"""Robot tasks in the reconstructed scene, with outcome checks and failure reasons.
+
+A task file (YAML) lists tasks; `auto_tasks` proposes pick-and-place tasks for every graspable object
+within reach when none are given. The scripted pick-and-place is the reference controller; a learned
+policy can replace it behind the same `Rollout` (observations from the onboard cameras, actions as
+TCP targets + gripper), and the same checks score it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import yaml
+
+from realsim.geometry import quat_to_mat
+from realsim.project import Run, write_json
+from realsim.robot.compose import PANDA, Placement, compose, save
+from realsim.robot.controller import ArmController, Pose, top_down
+from realsim.robot.record import Recorder
+from realsim.scene.spec import ObjectSpec, SceneSpec
+
+
+@dataclass
+class Task:
+    name: str
+    type: str = "pick_place"
+    object: str = ""
+    place_xy: list[float] | None = None          # explicit target on the support
+    place_near: str | None = None                # or next to another object
+    offset: list[float] = field(default_factory=lambda: [0.0, 0.15])
+    instruction: str = ""
+
+
+def load_tasks(path: Path) -> list[Task]:
+    data = yaml.safe_load(Path(path).read_text())
+    return [Task(**t) for t in data.get("tasks", data if isinstance(data, list) else [])]
+
+
+def _free_spot(spec: SceneSpec, obj: ObjectSpec, base_xy: np.ndarray, reach: float, rng) -> list[float] | None:
+    top = spec.supports()[0].collision[0]
+    hx, hy = top.size[0] - 0.08, top.size[1] - 0.08
+    others = [o for o in spec.dynamic() if o.id != obj.id]
+    r_obj = np.linalg.norm(obj.half_extents()[:2])
+    for _ in range(400):
+        xy = np.array(top.pos[:2]) + rng.uniform([-hx, -hy], [hx, hy])
+        if np.linalg.norm(xy - base_xy) > reach - 0.12 or np.linalg.norm(xy - base_xy) < 0.3:
+            continue
+        if np.linalg.norm(xy - np.array(obj.pos[:2])) < 0.12:
+            continue
+        if all(np.linalg.norm(xy - np.array(o.pos[:2])) > r_obj + np.linalg.norm(o.half_extents()[:2]) + 0.04
+               for o in others):
+            return xy.round(3).tolist()
+    return None
+
+
+def auto_tasks(spec: SceneSpec, placement: Placement, seed: int = 0) -> list[Task]:
+    rng = np.random.default_rng(seed)
+    tasks = []
+    for o in spec.dynamic():
+        if o.id not in placement.reachable or not o.graspable:
+            continue
+        if min(o.half_extents()[:2]) * 2 > PANDA.max_opening - 0.01:
+            continue
+        spot = _free_spot(spec, o, placement.pos[:2], PANDA.reach, rng)
+        if spot:
+            tasks.append(Task(name=f"move_{o.id}", object=o.id, place_xy=spot,
+                              instruction=f"pick up the {o.label} and put it down at {spot}"))
+    return tasks
+
+
+class Rollout:
+    def __init__(self, run: Run, spec: SceneSpec, cameras=("head", "wrist"), fps: int = 30,
+                 resolution=(640, 480), splat: bool = False):
+        self.run, self.spec = run, spec
+        world, self.placement = compose(run.scene / "scene.xml", spec, PANDA, wrist_res=resolution,
+                                        head_res=resolution)
+        self.model = world.compile()
+        save(world, run.scene)
+        self.data = mujoco.MjData(self.model)
+        names = {self.model.camera(i).name for i in range(self.model.ncam)}
+        self.cameras = [c if c in names else f"robot/{c}" for c in cameras]
+        self.fps = fps
+        self.splat = None
+        if splat:
+            from realsim.render.hybrid import SplatScene
+            self.splat = SplatScene(run.splat)
+
+    def _object_state(self, oid: str):
+        bid = self.model.body(oid).id
+        return self.data.xpos[bid].copy(), self.data.xmat[bid].reshape(3, 3).copy()
+
+    def run_task(self, task: Task) -> dict:
+        mujoco.mj_resetData(self.model, self.data)
+        ctl = ArmController(self.model, self.data, PANDA)
+        ctl.reset_home()
+        for _ in range(int(0.5 / ctl.control_dt)):           # let objects settle under the arm
+            ctl.step()
+        out_dir = self.run.task(task.name)
+        bodies = {o.id: self.model.body(o.id).id for o in self.spec.dynamic()}
+        rec = Recorder(self.model, self.data, self.cameras, out_dir, self.fps, bodies, splat=self.splat)
+        ctl.callbacks.append(rec.maybe_capture)
+        rec.maybe_capture()
+
+        obj = self.spec.get(task.object)
+        start = {oid: self._object_state(oid) for oid in bodies}
+        p0, R0 = start[task.object]
+        if task.place_near:
+            target_xy = np.array(self._object_state(task.place_near)[0][:2]) + np.array(task.offset)
+        else:
+            target_xy = np.array(task.place_xy)
+        half = obj.half_extents()
+        # Close the fingers across the object's narrow horizontal axis.
+        axes = R0[:2, :2]
+        narrow = 0 if half[0] <= half[1] else 1
+        grip_yaw = float(np.arctan2(axes[1, narrow], axes[0, narrow]))
+        base_to_obj = np.arctan2(p0[1] - self.placement.pos[1], p0[0] - self.placement.pos[0])
+        # Choose the equivalent yaw (mod pi) that keeps the wrist least twisted relative to the base.
+        if np.cos(grip_yaw - base_to_obj - np.pi / 2) < 0:
+            grip_yaw += np.pi
+        top_z = p0[2] + half[2]
+        support_top = self.placement.pedestal_height
+        grasp_z = max(top_z - min(0.035, half[2] * 1.2), support_top + 0.012)
+        rot = top_down(grip_yaw)
+        phases = []
+
+        def phase(name, fn):
+            err = fn()
+            phases.append({"phase": name, "t": round(float(self.data.time), 3),
+                           "tcp_error_m": round(err, 4) if isinstance(err, float) else None})
+
+        phase("pregrasp", lambda: ctl.move_to(Pose(np.array([p0[0], p0[1], top_z + 0.12]), rot), 2.0))
+        phase("descend", lambda: ctl.move_to(Pose(np.array([p0[0], p0[1], grasp_z]), rot), 1.2))
+        phase("close", lambda: ctl.gripper(True, 0.8))
+        gap_closed = ctl.finger_gap()
+        phase("lift", lambda: ctl.move_to(Pose(np.array([p0[0], p0[1], top_z + 0.15]), rot), 1.2))
+        lifted_z = self._object_state(task.object)[0][2]
+        # Rotate the hand with the arm's sweep about the base (joint 1), so the wrist keeps its pose
+        # relative to the forearm instead of winding joint 7 into its limit.
+        sweep = np.arctan2(target_xy[1] - self.placement.pos[1], target_xy[0] - self.placement.pos[0]) - base_to_obj
+        rot_place = top_down(grip_yaw + sweep)
+        mid_xy = (np.array(p0[:2]) + target_xy) / 2
+        phase("carry", lambda: (ctl.move_to(Pose(np.array([mid_xy[0], mid_xy[1], top_z + 0.18]),
+                                                 top_down(grip_yaw + sweep / 2)), 1.2),
+                                ctl.move_to(Pose(np.array([target_xy[0], target_xy[1], top_z + 0.15]), rot_place),
+                                            1.2))[1])
+        carried = self._object_state(task.object)[0]
+        place_z = support_top + (grasp_z - support_top) + 0.008
+        phase("lower", lambda: ctl.move_to(Pose(np.array([target_xy[0], target_xy[1], place_z]), rot_place), 1.2))
+        phase("release", lambda: ctl.gripper(False, 0.6))
+        phase("retreat", lambda: ctl.move_to(Pose(np.array([target_xy[0], target_xy[1], top_z + 0.15]), rot_place),
+                                             1.0))
+        for _ in range(int(0.8 / ctl.control_dt)):
+            ctl.step()
+        cams = rec.close()
+
+        p1, R1 = self._object_state(task.object)
+        tilt = float(np.rad2deg(np.arccos(np.clip((R0[:, 2] @ R1[:, 2]), -1, 1))))
+        place_err = float(np.linalg.norm(p1[:2] - target_xy))
+        others_moved = {oid: round(float(np.linalg.norm(self._object_state(oid)[0] - st[0])), 4)
+                        for oid, st in start.items() if oid != task.object}
+        knocked = [oid for oid, d in others_moved.items() if d > 0.02]
+        reasons = []
+        if lifted_z - p0[2] < 0.05:
+            reasons.append("not_lifted")
+        elif carried[2] - p0[2] < 0.05 or np.linalg.norm(carried[:2] - target_xy) > 0.06:
+            reasons.append("dropped_in_transit")
+        if p1[2] < support_top - 0.05:
+            reasons.append("fell_off")
+        if tilt > 25:
+            reasons.append("tipped")
+        if place_err > 0.04 and "not_lifted" not in reasons:
+            reasons.append("missed_target")
+        if knocked:
+            reasons.append("knocked_other_objects")
+        result = {"task": task.__dict__, "success": not reasons, "failure_reasons": reasons,
+                  "place_error_m": round(place_err, 4), "final_tilt_deg": round(tilt, 1),
+                  "gripper_gap_after_close_m": round(gap_closed, 4), "others_moved_m": others_moved,
+                  "phases": phases, "cameras": cams, "robot_base": self.placement.pos.tolist(),
+                  "robot_yaw": self.placement.yaw, "sim_time_s": round(float(self.data.time), 2)}
+        write_json(out_dir / "result.json", result)
+        return result
+
+
+def run_tasks(run: Run, tasks: list[Task] | None = None, resolution=(640, 480), fps: int = 30,
+              splat: bool = False) -> list[dict]:
+    spec = SceneSpec.load(run.scene_json)
+    rollout = Rollout(run, spec, resolution=resolution, fps=fps, splat=splat)
+    tasks = tasks or auto_tasks(spec, rollout.placement)
+    if not tasks:
+        raise RuntimeError("no feasible tasks: no graspable object within reach (check labels/graspable)")
+    results = [rollout.run_task(t) for t in tasks]
+    write_json(run.dir("tasks") / "summary.json", {
+        "placement": {"pos": rollout.placement.pos.tolist(), "yaw": rollout.placement.yaw,
+                      "edge": rollout.placement.edge, "reachable": rollout.placement.reachable},
+        "results": [{"task": r["task"]["name"], "success": r["success"], "reasons": r["failure_reasons"]}
+                    for r in results]})
+    return results
+
+
+__all__ = ["Task", "auto_tasks", "load_tasks", "run_tasks", "quat_to_mat"]

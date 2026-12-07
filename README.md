@@ -1,0 +1,136 @@
+# realsim
+
+Phone video of a real room → photo-textured, physically valid **MuJoCo** digital twin (URDF + MJCF) →
+a robot performs tasks in it, recording its **onboard cameras** → the original video is used to make
+those camera feeds **photoreal**.
+
+![pipeline stages on the synthetic test capture](docs/showcase.jpg)
+
+*Synthetic test capture, CPU only. 1: a keyframe from the input video. 2: the reconstructed MuJoCo
+scene rendered from the same camera. 3: the Panda's head and wrist cameras during a pick-and-place.
+4: the same frames with real video pixels reprojected in, before any image model.*
+
+```mermaid
+flowchart LR
+  V[phone video] --> F[keyframes]
+  F --> R[MapAnything / VGGT<br/>poses + metric depth]
+  R --> A[gravity + metric alignment<br/>floor z=0]
+  A --> T[TSDF fusion<br/>room 2 cm, work surface 5 mm]
+  T --> S[segment: support, legs,<br/>objects, obstacles]
+  S --> B[objects: 2.5D solids, primitives /<br/>hull / CoACD, mass, friction]
+  T --> X[projective texture baking<br/>from the video]
+  B & X --> SP[scene.json]
+  SP --> U[URDF + MJCF]
+  U --> VAL[validate: physics, URDF,<br/>coverage, render vs video]
+  VAL --> AG[Claude agent loop<br/>render / compare / edit / validate]
+  AG --> SP
+  U --> RB[Panda + wrist & head cams<br/>mink IK, tasks, outcome checks]
+  RB --> REC[RGB + depth + seg + poses]
+  REC --> E[retrieve reference frames by view overlap<br/>reproject real pixels with sim depth]
+  R --> E
+  E --> M[Gemini / GPT Image keyframes + flow,<br/>or Cosmos Transfer video]
+  M --> OUT[photoreal onboard video]
+```
+
+## Stages
+
+| Stage | Command | What it does | Main code |
+|---|---|---|---|
+| 1. Keyframes | `realsim frames` | Sharpest frame per time window; drops near-duplicates | `ingest/frames.py` |
+| 1. Reconstruction | `realsim reconstruct` | **MapAnything** (metric, default) or **VGGT** gives per-frame pose + depth + confidence. RANSAC finds horizontal planes; gravity comes from the work surface, the floor goes to z = 0 and the table is centred on the origin. Confidence-weighted TSDF at two resolutions | `recon/` |
+| 2. Scene build | `realsim build` | Table top fitted as a local plane; objects = clusters seeded 1.2 cm above it. Legs and obstacles come from a 2D occupancy of vertical structure, split into boxes. Each object becomes a closed 2.5D solid; collision is a **primitive** when the footprint IoU says so, otherwise a **convex hull**, otherwise **CoACD**. **Projective texture baking** copies video pixels into a UV atlas (exposure-compensated, seam-smoothed). Writes `scene.json`, per-object + scene **URDF**, **MJCF** | `scene/` |
+| 2. Checks | `realsim validate` | Compiles MJCF and URDF; interpenetration; 2 s settle test (floating, sunk, sliding, tipping, falling); density; collision covers observed points; renders every keyframe pose → PSNR / SSIM / depth error / per-object silhouette IoU | `scene/validate.py` |
+| 2. Autofix | `realsim autofix` | Settle-and-snap, mass sanity, speckle removal | `scene/autofix.py` |
+| 2. Agent | `realsim agent` | **Claude (Agent SDK)** with tools: `scene_summary`, `render_compare` (video vs sim, objects labelled, optional collision overlay), `view_object`, `update_object` / `add_object` / `remove_object` / `update_scene`, `validate`, `finish`. It can also edit `scene.json` directly. Loops until validation passes | `agent/` |
+| 3. Robot | `realsim tasks` | Menagerie **Franka Panda** on a pedestal, placed on the table edge that reaches the most graspable objects. Wrist and head cameras. **mink** differential IK. Pick-and-place with outcome checks (`not_lifted`, `dropped_in_transit`, `missed_target`, `tipped`, `knocked_other_objects`, `fell_off`). Records RGB, depth, segmentation, camera poses and a no-robot shading pass | `robot/` |
+| 4. Enhance | `realsim enhance` | For each robot frame: pick the video keyframes that see the same surfaces (visibility-tested view overlap), reproject their real pixels using sim depth, re-apply the robot's shadow, then run **Gemini 3 Pro Image** / **GPT Image** on keyframes and propagate by optical flow, or **Cosmos Transfer** on the whole clip | `enhance/` |
+| Optional | `realsim splat`, `tasks --splat` | **Gaussian splat** (gsplat) of the capture in the same frame. Object Gaussians move with their simulated pose, and the robot is composited by depth | `splat/`, `render/hybrid.py` |
+
+`realsim all video.mp4 --run runs/<name>` runs everything. Each stage reads and writes `runs/<name>/`,
+so any stage can be re-run on its own.
+
+## Quick start: CPU, synthetic capture (about 4 minutes)
+
+```bash
+uv venv -p 3.12 && source .venv/bin/activate
+uv pip install -e ".[collision,dev]"
+realsim synth runs/_synth                       # renders capture.mp4 of a known tabletop scene
+realsim all runs/_synth/capture.mp4 --run runs/demo --backend oracle --capture-dir runs/_synth \
+    --no-agent --enhance-backend classical --res 320x240 --fps 10
+pytest -q                                       # 16 tests, ~2 min
+```
+
+The **oracle** backend stands in for MapAnything on CPU. It returns true poses with rendered depth,
+degraded with feed-forward-style errors: a per-frame scale error, smooth depth warp, pixel noise and
+pose jitter, all in an arbitrary output frame. Everything downstream then runs on realistic inputs
+whose answer is known. MuJoCo Menagerie is cloned into `third_party/` on first use (or set
+`REALSIM_MENAGERIE`).
+
+## Real capture (GPU)
+
+```bash
+uv pip install -e ".[recon,collision,agent,enhance]"
+uv pip install "git+https://github.com/facebookresearch/map-anything"   # default backend
+uv pip install "git+https://github.com/facebookresearch/vggt"           # optional, not metric
+uv pip install -e ".[splat]"                                             # optional, gsplat
+export ANTHROPIC_API_KEY=...   GEMINI_API_KEY=...   # or OPENAI_API_KEY for --backend openai
+
+realsim all kitchen.mp4 --run runs/kitchen --enhance-backend gemini
+```
+
+How to film it: walk slowly around the work surface with the camera held upright, keeping the
+surface in view, plus some floor and a pass from higher up. 20–60 s is plenty. With VGGT, pass
+`--table-height 0.74` (measured, with the floor in view) or `--scale`. Model ids are configurable:
+`REALSIM_GEMINI_MODEL`, `REALSIM_OPENAI_MODEL`, and `REALSIM_COSMOS_CMD` (see
+`enhance/backends/cosmos.py`). Custom tasks: `realsim tasks --tasks configs/tasks.example.yaml`.
+
+## Results on the synthetic capture
+
+Measured here on 2 CPUs, 48 keyframes, end-to-end `realsim all` in 3.5 min:
+
+- Table height 0.741 m (true 0.740). Footprint 1.19 × 0.72 m (true 1.20 × 0.70). All 4 legs found within ~1 cm.
+- All 5 objects found. Can: cylinder r = 0.034 m (true 0.033). Book and cereal box within ~1.5 cm. The wall and cabinet obstacles came out as correctly sized boxes.
+- Validation: 0 issues. Nothing moves in the settle test. URDF and MJCF agree. Render vs video: PSNR 20.3 dB, SSIM 0.79, depth error 0.7%, silhouette IoU 0.85–0.95.
+- Pick-and-place: success, 3–7 mm placement error, nothing else disturbed. IK tracking under 6 mm.
+- Enhancement composite: 85% (head) and 78–87% (wrist) of scene pixels come from real video frames.
+
+## What is and isn't verified
+
+**Run and tested here (CPU):** keyframes, alignment, TSDF, segmentation, object modelling, CoACD,
+texture baking, URDF/MJCF, every validation check, autofix, every agent tool (called directly),
+robot composition, IK, tasks, recording, reprojection, flow propagation, the classical backend and
+the CLI.
+
+**Written against current APIs but not run here (needs GPU or API keys):** the MapAnything and
+VGGT backends, gsplat training and hybrid rendering, the Gemini, OpenAI and Cosmos backends, and
+the live Claude loop (its tools are tested; the conversation itself is not). Expect small API-drift
+fixes on first use, MapAnything's output keys and Cosmos's spec format in particular.
+
+## Design notes
+
+- **One source of truth.** The agent, autofix and people all edit `scene.json`. URDF and MJCF are
+  always regenerated from it, so every fix can be diffed and replayed.
+- **Photo-textured, not guessed.** The hackathon version had a vision model estimate box sizes from
+  a few frames. Here, geometry comes from multi-view metric depth and appearance comes from the video
+  pixels. Baked materials are mostly emissive, so the real lighting shows through while MuJoCo lights
+  still cast the robot's shadow.
+- **Agent sees what you would.** The agent compares the sim against the real frames from the exact
+  camera poses and gets numeric checks alongside. Judgement calls (labels, masses, merged or split
+  objects, roles) are its job; deterministic fixes are not.
+- **Enhancement is anchored to reality.** The image model gets real pixels already reprojected into
+  the robot's view, plus the matching reference frames. It repairs rather than invents, and
+  keyframing plus residual flow propagation keeps it temporally stable.
+
+## Known limitations and next steps
+
+- Objects are 2.5D solids, so overhangs (mug handles, chair seats) fill down to the support.
+  2D instance masks (e.g. SAM 3) lifted to 3D would separate touching objects better than geometric
+  clustering. The reconstruction contract already allows adding them.
+- Far floor and walls are the noisiest geometry. The splat background is the fix for photorealism
+  there.
+- Lighting is a fixed key and fill light. Estimating light direction from the video's shadows would
+  make robot shadows match.
+- The controller is scripted. `Rollout` is the place to plug in a learned policy that reads the
+  onboard cameras, and the same outcome checks score it. Mobile bases (Menagerie's Stretch or
+  TIAGo) need only a new `RobotDef`.
+- Running the scene on Isaac via Antioch, as the hackathon did, is a URDF import away.
