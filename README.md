@@ -165,8 +165,8 @@ head is visible at the back left).*
 
 ![Google Robot picking the Red Bull can](docs/desk_hq_robot.jpg)
 
-*The Google Robot picks the Red Bull can and places it 3.9 cm from the target, with nothing else
-disturbed. The observer viewpoint is chosen by ray-casting a ring of candidate views for clear lines of
+*The Google Robot picks the Red Bull can and places it 1.9 cm from the target, upright, with nothing
+else disturbed. The observer viewpoint is chosen by ray-casting a ring of candidate views for clear lines of
 sight to the robot and its target, preferring directions the video was filmed from.*
 
 The earlier CPU path guessed depth one frame at a time (MiDaS) and fused it in a TSDF. Single-image
@@ -192,6 +192,22 @@ the textures were smeared. Three changes fix this:
    every frame that sees it unoccluded, using the mesh's rendered depth as the z-test. The median
    removes most transient people and glare. The MVS mesh is kept only on and around the desk.
 
+4. **Metric scale from the objects in the scene (`recon/metric.py`).** The first version scaled the
+   world so that the floor-to-desk distance was 0.74 m. The "floor" it found was the chair seats, so
+   the whole twin came out about 2.6x too large. Laptops were a metre wide, the phone was held 3 m off
+   the ground, and the real-size robot closed its gripper on a 6 cm collider inside a can that was
+   drawn 2.6 times too big. Now every YOLO mask in every frame votes: it is back-projected in that one
+   view, and its footprint is compared with the class's real size (phone, mouse, bottle, can,
+   laptop). That gives 445 votes on IMG_2125, a per-class weighted median, and a correction of x0.382.
+   Two independent checks agree. The phone now sits 0.88 m above the desk, and the desk comes out
+   1.57 x 0.78 m, which is a standard 1600 x 800 office desk. With the scale known, a "floor" only
+   0.34 m below the desk is rejected, and the floor is placed one desk-height down.
+5. **Colliders where the pixels are.** A can's cylinder collider is centred on its own visual faces.
+   The fingers close round a slim can at mid-height, not on a 2 cm rim. For round objects, the
+   closing direction is the yaw with the most room, so the gripper does not push into a neighbouring
+   laptop. Autofix repeats its freeze pass, because freezing one object can unsettle the object next
+   to it.
+
 Measured against the video at its own camera poses (`realsim validate`):
 
 | | PSNR | SSIM |
@@ -199,6 +215,7 @@ Measured against the video at its own camera poses (`realsim validate`):
 | COLMAP + MiDaS + TSDF (before) | 14.6 dB | 0.41 |
 | + OpenMVS photogrammetry | 15.0 dB | 0.59 |
 | + photographic backdrop | 17.1 dB | 0.63 |
+| + true metric scale (room box refitted, desk patch lowered) | 16.6 dB | 0.59 |
 
 `render/replay.py` re-renders a rollout along the phone's own smoothed camera path, next to the real
 video. This is the most direct visual check of how faithful the twin is.
@@ -214,8 +231,8 @@ Honest limits on this video:
   photogrammetry artefacts. `scene/backdrop.py` has an experimental `refine_cylinder` (photo-consistency
   search over the axis) plus `textured_cylinder` (median-of-views can skin), but they are not wired in
   yet: the axis is still off by a centimetre or two, so the skin picks up desk colour.
-- The Red Bull can's collider was set by hand (agent-style `scene.json` edit) to a 6 cm square box,
-  because two parallel fingers hold a box more stably than the 9 cm fitted cylinder.
+- MVS recovers only the lower half of a shiny can. At true scale the can's collider is the class
+  minimum (11 cm) and its visual is the ragged lower half; close-up wrist views show this.
 
 ## Real capture (GPU)
 

@@ -161,6 +161,17 @@ def task_candidates(spec: SceneSpec, robot: RobotDef) -> list:
     return out
 
 
+def _dist_to_footprint(o, xy) -> float:
+    """Distance from xy to an obstacle's footprint: its oriented rectangle (a bounding circle would
+    make a long, thin box such as a desk's cross-bar block the whole side of the desk)."""
+    half = o.half_extents()[:2]
+    yaw = 2 * np.arctan2(o.quat[3], o.quat[0]) if o.quat is not None else 0.0
+    c, s_ = np.cos(-yaw), np.sin(-yaw)
+    d = np.asarray(xy, float) - np.asarray(o.pos[:2])
+    local = np.array([c * d[0] - s_ * d[1], s_ * d[0] + c * d[1]])
+    return float(np.linalg.norm(np.maximum(np.abs(local) - half, 0.0)))
+
+
 def choose_placement(spec: SceneSpec, robot: RobotDef, prefer: list[str] | None = None) -> Placement:
     support = spec.supports()[0]
     top = support.collision[0]
@@ -187,8 +198,7 @@ def choose_placement(spec: SceneSpec, robot: RobotDef, prefer: list[str] | None 
         shoulder = xy + Ry @ np.array(robot.shoulder[:2])
         dists = [np.linalg.norm(np.array(o.pos[:2]) - shoulder) for o in graspable]
         reachable = [o.id for o, d in zip(graspable, dists) if d < robot.reach]
-        clear = all(np.linalg.norm(np.array(o.pos[:2]) - xy) > np.linalg.norm(o.half_extents()[:2]) + robot.footprint
-                    for o in obstacles)
+        clear = all(_dist_to_footprint(o, xy) > robot.footprint for o in obstacles)
         score = len(reachable) - 0.05 * float(np.mean(dists) if dists else 0) + (0 if clear else -100)
         if prefer:
             # Tasks name their objects: reach those first, and prefer them close to the shoulder.

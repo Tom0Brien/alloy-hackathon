@@ -176,6 +176,30 @@ class Rollout:
             from realsim.render.hybrid import SplatScene
             self.splat = SplatScene(run.splat)
 
+    def _clear_grip_yaw(self, oid: str, p0, half, grasp_z: float, base_to_obj: float) -> float:
+        """For a round object any closing direction works, so close the fingers where there is room:
+        the yaw whose two fingertips are farthest from neighbouring objects (a can beside a laptop is
+        approached with the fingers either side along the laptop, not into it)."""
+        from realsim.robot.compose import _dist_to_footprint
+
+        others = [o for o in self.spec.objects if o.id != oid and o.role != "support"
+                  and o.pos[2] + o.half_extents()[2] > grasp_z - 0.06]
+        best = None
+        for yaw in np.linspace(0, np.pi, 12, endpoint=False):
+            d = np.array([np.cos(yaw), np.sin(yaw)])
+            tips = [p0[:2] + sgn * (max(half[0], half[1]) + 0.03) * d for sgn in (1, -1)]
+            clear = min([_dist_to_footprint(o, t) for o in others for t in tips] or [1.0])
+            # |cos| = 1 is the wrist's natural yaw for this reach (see the narrow-axis rule above).
+            natural = abs(np.cos(yaw - base_to_obj - np.pi / 2))
+            # Ties within 1 cm go to the least twisted wrist.
+            key = (round(min(clear, 0.08) / 0.01), natural)
+            if best is None or key > best[0]:
+                best = (key, yaw)
+        yaw = float(best[1])
+        if np.cos(yaw - base_to_obj - np.pi / 2) < 0:
+            yaw += np.pi
+        return yaw
+
     def _object_state(self, oid: str):
         bid = self.model.body(oid).id
         return self.data.xpos[bid].copy(), self.data.xmat[bid].reshape(3, 3).copy()
@@ -217,7 +241,10 @@ class Rollout:
             grip_yaw += np.pi
         top_z = p0[2] + half[2]
         support_top = self.placement.pedestal_height
-        grasp_z = max(top_z - min(0.035, half[2] * 1.2), support_top + 0.012)
+        # Hold round the middle when the fingertips allow it: a 2-3 cm rim grip slips under carry.
+        grasp_z = max(top_z - min(0.06, half[2] * 1.0), support_top + 0.012)
+        if abs(half[0] - half[1]) < 0.006:
+            grip_yaw = self._clear_grip_yaw(task.object, p0, half, grasp_z, base_to_obj)
         rot = top_down(grip_yaw)
         phases = []
 
