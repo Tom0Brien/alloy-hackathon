@@ -6,3 +6,4 @@ third_party/
 .env
 *.egg-info/
 .pytest_cache/
+MUJOCO_LOG.TXT
