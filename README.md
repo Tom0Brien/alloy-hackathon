@@ -7,8 +7,14 @@ those camera feeds **photoreal**.
 ![pipeline stages on the synthetic test capture](docs/showcase.jpg)
 
 *Synthetic test capture, CPU only. 1: a keyframe from the input video. 2: the reconstructed MuJoCo
-scene rendered from the same camera. 3: the Panda's head and wrist cameras during a pick-and-place.
-4: the same frames with real video pixels reprojected in, before any image model.*
+scene rendered from the same camera. 3: the Google Robot's head and wrist cameras during a
+pick-and-place. 4: the same frames with real video pixels reprojected in, before any image model.*
+
+![real video: Mip-NeRF 360 kitchen](docs/kitchen_real.jpg)
+
+*Real video (Mip-NeRF 360 "kitchen", CPU path: COLMAP + MiDaS DPT). From left: a real frame; the
+reconstructed MuJoCo scene from the same camera; the Google Robot's head and wrist cameras while it
+grasps the red pouch on the table.*
 
 ```mermaid
 flowchart LR
@@ -37,12 +43,12 @@ flowchart LR
 | Stage | Command | What it does | Main code |
 |---|---|---|---|
 | 1. Keyframes | `realsim frames` | Sharpest frame per time window; drops near-duplicates | `ingest/frames.py` |
-| 1. Reconstruction | `realsim reconstruct` | **MapAnything** (metric, default) or **VGGT** gives per-frame pose + depth + confidence. RANSAC finds horizontal planes; gravity comes from the work surface, the floor goes to z = 0 and the table is centred on the origin. Confidence-weighted TSDF at two resolutions | `recon/` |
+| 1. Reconstruction | `realsim reconstruct` | **MapAnything** (metric, default, GPU), **VGGT** (GPU), or **colmap** (CPU: COLMAP poses + MiDaS DPT depth, aligned to COLMAP's sparse points with a smooth per-frame correction, then filtered by multi-view consistency) gives per-frame pose + depth + confidence. RANSAC finds horizontal planes; gravity comes from the work surface, the floor goes to z = 0 and the table is centred on the origin. Confidence-weighted TSDF at two resolutions | `recon/` |
 | 2. Scene build | `realsim build` | Table top fitted as a local plane; objects = clusters seeded 1.2 cm above it. Legs and obstacles come from a 2D occupancy of vertical structure, split into boxes. Each object becomes a closed 2.5D solid; collision is a **primitive** when the footprint IoU says so, otherwise a **convex hull**, otherwise **CoACD**. **Projective texture baking** copies video pixels into a UV atlas (exposure-compensated, seam-smoothed). Writes `scene.json`, per-object + scene **URDF**, **MJCF** | `scene/` |
 | 2. Checks | `realsim validate` | Compiles MJCF and URDF; interpenetration; 2 s settle test (floating, sunk, sliding, tipping, falling); density; collision covers observed points; renders every keyframe pose → PSNR / SSIM / depth error / per-object silhouette IoU | `scene/validate.py` |
 | 2. Autofix | `realsim autofix` | Settle-and-snap, mass sanity, speckle removal | `scene/autofix.py` |
 | 2. Agent | `realsim agent` | **Claude (Agent SDK)** with tools: `scene_summary`, `render_compare` (video vs sim, objects labelled, optional collision overlay), `view_object`, `update_object` / `add_object` / `remove_object` / `update_scene`, `validate`, `finish`. It can also edit `scene.json` directly. Loops until validation passes | `agent/` |
-| 3. Robot | `realsim tasks` | Menagerie **Franka Panda** on a pedestal, placed on the table edge that reaches the most graspable objects. Wrist and head cameras. **mink** differential IK. Pick-and-place with outcome checks (`not_lifted`, `dropped_in_transit`, `missed_target`, `tipped`, `knocked_other_objects`, `fell_off`). Records RGB, depth, segmentation, camera poses and a no-robot shading pass | `robot/` |
+| 3. Robot | `realsim tasks` | Menagerie **Google Robot** (default: the Everyday Robots / RT-1 mobile manipulator, parked beside the table, head camera + added wrist camera) or **Franka Panda** (`--robot panda`, on a pedestal). The robot parks where it can reach the most graspable objects. **mink** differential IK. Pick-and-place with outcome checks (`not_lifted`, `dropped_in_transit`, `missed_target`, `tipped`, `knocked_other_objects`, `fell_off`). Records RGB, depth, segmentation, camera poses and a no-robot shading pass | `robot/` |
 | 4. Enhance | `realsim enhance` | For each robot frame: pick the video keyframes that see the same surfaces (visibility-tested view overlap), reproject their real pixels using sim depth, re-apply the robot's shadow, then run **Gemini 3 Pro Image** / **GPT Image** on keyframes and propagate by optical flow, or **Cosmos Transfer** on the whole clip | `enhance/` |
 | Optional | `realsim splat`, `tasks --splat` | **Gaussian splat** (gsplat) of the capture in the same frame. Object Gaussians move with their simulated pose, and the robot is composited by depth | `splat/`, `render/hybrid.py` |
 
@@ -65,6 +71,47 @@ degraded with feed-forward-style errors: a per-frame scale error, smooth depth w
 pose jitter, all in an arbitrary output frame. Everything downstream then runs on realistic inputs
 whose answer is known. MuJoCo Menagerie is cloned into `third_party/` on first use (or set
 `REALSIM_MENAGERIE`).
+
+## Robots
+
+`--robot google_robot` (default) or `--robot panda`. A robot is a `RobotDef` in `robot/compose.py`:
+the Menagerie model, arm joints, gripper drives, TCP, reach, mount ("floor" for mobile bases parked
+beside the table, "pedestal" for fixed arms), camera mounts and a gain tune-up. Adding Stretch or
+TIAGo is a new entry.
+
+Google Robot specifics:
+- Menagerie gives it a fixed base and a 7-joint arm, starting with torso yaw.
+- Its two hinged fingers open about 15 cm.
+- Its servo gains are scaled 8× so the arm tracks position commands under contact.
+- The real robot's head camera is modelled as a fixed camera at the head, aimed at the work surface.
+- The wrist camera is an addition.
+
+On the synthetic scene it completes pick-and-place with 1.4–3.3 cm placement error.
+
+## Real test videos
+
+```bash
+uv pip install -e ".[colmap,collision]"
+python scripts/fetch_test_videos.py              # runs/videos/kitchen.mp4, room.mp4 (not committed)
+realsim all runs/videos/kitchen.mp4 --run runs/kitchen --backend colmap --scale 0.163 --table-height 0.75 \
+    --no-agent --enhance-backend classical --res 384x288 --fps 10
+```
+
+`kitchen.mp4` is 25 frames of a real 360° walkaround of a dining table with a LEGO bulldozer: the
+Mip-NeRF 360 "kitchen" scene as packaged in VGGT's examples. MapAnything and VGGT need GPU weights
+from Hugging Face. This sandbox could not reach Hugging Face, so the real-video path was built and
+tested on CPU.
+
+What happened on the kitchen video (CPU, about 5 minutes end to end):
+- COLMAP registered 23/25 frames at 0.36 px reprojection error.
+- DPT depth agrees with COLMAP's points to 1.1% (median) after local alignment. 56% of pixels pass the multi-view check.
+- The floor is never in view, so scale came from the orange placemat, assumed to be a standard 45 × 30 cm. The table height was assumed to be 0.75 m.
+- The scene validates with no physics issues after autofix, which extended the tabletop under objects resting beyond the filmed part of the table and boxed two unstable mesh colliders. Render vs video: depth error 1.6%. PSNR is lower than synthetic (14.7 dB), because the far background was barely filmed.
+- The bulldozer reconstructs but comes out as two clusters. Some table clutter shows up as small objects. Merging, labelling and dropping these is the agent's job. Not run here: no API key.
+- The Google Robot grasps and lifts the red pouch at the table's corner, then drops it in transit. Its convex-hull collider is a poor model of a soft pouch.
+
+Real video is much harder than the synthetic scene. Expect to use the agent and a GPU backend for
+production scenes.
 
 ## Real capture (GPU)
 
@@ -96,7 +143,7 @@ Measured here on 2 CPUs, 48 keyframes, end-to-end `realsim all` in 3.5 min:
 
 ## What is and isn't verified
 
-**Run and tested here (CPU):** keyframes, alignment, TSDF, segmentation, object modelling, CoACD,
+**Run and tested here (CPU):** the COLMAP + MiDaS real-video backend (on the kitchen video), the Google Robot and Panda, keyframes, alignment, TSDF, segmentation, object modelling, CoACD,
 texture baking, URDF/MJCF, every validation check, autofix, every agent tool (called directly),
 robot composition, IK, tasks, recording, reprojection, flow propagation, the classical backend and
 the CLI.

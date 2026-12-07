@@ -17,7 +17,7 @@ import yaml
 
 from realsim.geometry import quat_to_mat
 from realsim.project import Run, write_json
-from realsim.robot.compose import PANDA, Placement, compose, save
+from realsim.robot.compose import Placement, RobotDef, compose, get_robot, save, task_candidates
 from realsim.robot.controller import ArmController, Pose, top_down
 from realsim.robot.record import Recorder
 from realsim.scene.spec import ObjectSpec, SceneSpec
@@ -39,14 +39,14 @@ def load_tasks(path: Path) -> list[Task]:
     return [Task(**t) for t in data.get("tasks", data if isinstance(data, list) else [])]
 
 
-def _free_spot(spec: SceneSpec, obj: ObjectSpec, base_xy: np.ndarray, reach: float, rng) -> list[float] | None:
+def _free_spot(spec: SceneSpec, obj: ObjectSpec, shoulder_xy: np.ndarray, reach: float, rng) -> list[float] | None:
     top = spec.supports()[0].collision[0]
     hx, hy = top.size[0] - 0.08, top.size[1] - 0.08
     others = [o for o in spec.dynamic() if o.id != obj.id]
     r_obj = np.linalg.norm(obj.half_extents()[:2])
     for _ in range(400):
         xy = np.array(top.pos[:2]) + rng.uniform([-hx, -hy], [hx, hy])
-        if np.linalg.norm(xy - base_xy) > reach - 0.12 or np.linalg.norm(xy - base_xy) < 0.3:
+        if not 0.25 < np.linalg.norm(xy - shoulder_xy) < reach - 0.08:
             continue
         if np.linalg.norm(xy - np.array(obj.pos[:2])) < 0.12:
             continue
@@ -56,15 +56,14 @@ def _free_spot(spec: SceneSpec, obj: ObjectSpec, base_xy: np.ndarray, reach: flo
     return None
 
 
-def auto_tasks(spec: SceneSpec, placement: Placement, seed: int = 0) -> list[Task]:
+def auto_tasks(spec: SceneSpec, placement: Placement, robot: RobotDef | str | None = None, seed: int = 0) -> list[Task]:
+    robot = robot if isinstance(robot, RobotDef) else get_robot(robot)
     rng = np.random.default_rng(seed)
     tasks = []
-    for o in spec.dynamic():
-        if o.id not in placement.reachable or not o.graspable:
+    for o in task_candidates(spec, robot):
+        if o.id not in placement.reachable:
             continue
-        if min(o.half_extents()[:2]) * 2 > PANDA.max_opening - 0.01:
-            continue
-        spot = _free_spot(spec, o, placement.pos[:2], PANDA.reach, rng)
+        spot = _free_spot(spec, o, placement.shoulder[:2], robot.reach, rng)
         if spot:
             tasks.append(Task(name=f"move_{o.id}", object=o.id, place_xy=spot,
                               instruction=f"pick up the {o.label} and put it down at {spot}"))
@@ -73,9 +72,10 @@ def auto_tasks(spec: SceneSpec, placement: Placement, seed: int = 0) -> list[Tas
 
 class Rollout:
     def __init__(self, run: Run, spec: SceneSpec, cameras=("head", "wrist"), fps: int = 30,
-                 resolution=(640, 480), splat: bool = False):
+                 resolution=(640, 480), splat: bool = False, robot: RobotDef | str | None = None):
         self.run, self.spec = run, spec
-        world, self.placement = compose(run.scene / "scene.xml", spec, PANDA, wrist_res=resolution,
+        self.robot = robot if isinstance(robot, RobotDef) else get_robot(robot)
+        world, self.placement = compose(run.scene / "scene.xml", spec, self.robot, wrist_res=resolution,
                                         head_res=resolution)
         self.model = world.compile()
         save(world, run.scene)
@@ -94,8 +94,15 @@ class Rollout:
 
     def run_task(self, task: Task) -> dict:
         mujoco.mj_resetData(self.model, self.data)
-        ctl = ArmController(self.model, self.data, PANDA)
-        ctl.reset_home()
+        ctl = ArmController(self.model, self.data, self.robot)
+        if self.robot.ready_tcp is not None:
+            c, s_ = np.cos(self.placement.yaw), np.sin(self.placement.yaw)
+            rx, ry, rz = self.robot.ready_tcp
+            ready = np.array([self.placement.pos[0] + c * rx - s_ * ry, self.placement.pos[1] + s_ * rx + c * ry,
+                              self.placement.pedestal_height + rz])
+            ctl.reset_ready(Pose(ready, top_down(self.placement.yaw + np.pi / 2)))
+        else:
+            ctl.reset_home()
         for _ in range(int(0.5 / ctl.control_dt)):           # let objects settle under the arm
             ctl.step()
         out_dir = self.run.task(task.name)
@@ -178,21 +185,22 @@ class Rollout:
         result = {"task": task.__dict__, "success": not reasons, "failure_reasons": reasons,
                   "place_error_m": round(place_err, 4), "final_tilt_deg": round(tilt, 1),
                   "gripper_gap_after_close_m": round(gap_closed, 4), "others_moved_m": others_moved,
-                  "phases": phases, "cameras": cams, "robot_base": self.placement.pos.tolist(),
+                  "phases": phases, "cameras": cams, "robot": self.robot.name, "robot_base": self.placement.pos.tolist(),
                   "robot_yaw": self.placement.yaw, "sim_time_s": round(float(self.data.time), 2)}
         write_json(out_dir / "result.json", result)
         return result
 
 
 def run_tasks(run: Run, tasks: list[Task] | None = None, resolution=(640, 480), fps: int = 30,
-              splat: bool = False) -> list[dict]:
+              splat: bool = False, robot: str | None = None) -> list[dict]:
     spec = SceneSpec.load(run.scene_json)
-    rollout = Rollout(run, spec, resolution=resolution, fps=fps, splat=splat)
-    tasks = tasks or auto_tasks(spec, rollout.placement)
+    rollout = Rollout(run, spec, resolution=resolution, fps=fps, splat=splat, robot=robot)
+    tasks = tasks or auto_tasks(spec, rollout.placement, rollout.robot)
     if not tasks:
         raise RuntimeError("no feasible tasks: no graspable object within reach (check labels/graspable)")
     results = [rollout.run_task(t) for t in tasks]
     write_json(run.dir("tasks") / "summary.json", {
+        "robot": rollout.robot.name,
         "placement": {"pos": rollout.placement.pos.tolist(), "yaw": rollout.placement.yaw,
                       "edge": rollout.placement.edge, "reachable": rollout.placement.reachable},
         "results": [{"task": r["task"]["name"], "success": r["success"], "reasons": r["failure_reasons"]}

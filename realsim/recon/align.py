@@ -145,17 +145,20 @@ def min_area_rect(xy: np.ndarray) -> dict:
             "yaw": float(yaw)}
 
 
-def _classify(pts, planes, up, metric, extent):
+def _classify(pts, planes, up, metric, extent, unit=None):
     R = rotation_between(up, np.array([0.0, 0, 1]))
     z = pts @ R.T[:, 2]
     heights = sorted(((float(np.median(z[p.inliers])), p) for p in planes), key=lambda h: h[0])
     lowest_h, lowest = heights[0]
     floor_seen = len(heights) > 1 and lowest.count > 0.02 * len(pts)
-    gap = 0.2 * (1 if metric else extent / 1.5)
-    above = [(h, p) for h, p in heights if not floor_seen or h > lowest_h + gap]
-    surface = max(above, key=lambda hp: hp[1].count)[1] if above else heights[-1][1]
-    if surface is lowest:
-        floor_seen = False
+    # Floor and work surface must be at least ~0.3 m apart (in model units when the scale is known).
+    gap = 0.3 * unit if unit else 0.2 * (1 if metric else extent / 1.5)
+    above = [(h, p) for h, p in heights if h > lowest_h + gap]
+    if not floor_seen or not above:
+        # Everything is within one band (e.g. a table filmed from close up, split into slabs by depth
+        # noise): no floor in view, and the best-supported plane is the work surface.
+        return False, lowest, max(planes, key=lambda p: p.count), heights
+    surface = max(above, key=lambda hp: hp[1].count)[1]
     return floor_seen, lowest, surface, heights
 
 
@@ -175,11 +178,12 @@ def align(recon: Reconstruction, table_height: float | None = None, known_scale:
     if not planes:
         raise RuntimeError("no horizontal plane found: is the floor or a table visible?")
     # First pass picks floor and work surface with gravity from the best-supported plane.
-    floor_seen, lowest, surface, heights = _classify(pts, planes, planes[0].normal, recon.metric, extent)
+    unit = (1.0 / known_scale) if known_scale else (1.0 if recon.metric else None)
+    floor_seen, lowest, surface, heights = _classify(pts, planes, planes[0].normal, recon.metric, extent, unit)
     # Refine gravity from the work surface: it is closest to the cameras, so its depth is the most
     # accurate, and a small tilt fitted on a distant floor would lift one side of the table.
     if surface.count > 0.03 * len(pts):
-        floor_seen, lowest, surface, heights = _classify(pts, planes, surface.normal, recon.metric, extent)
+        floor_seen, lowest, surface, heights = _classify(pts, planes, surface.normal, recon.metric, extent, unit)
         up = surface.normal
     else:
         up = planes[0].normal
@@ -225,7 +229,12 @@ def align(recon: Reconstruction, table_height: float | None = None, known_scale:
         floor_z = float(np.percentile(pts_r[:, 2], 0.5)) * scale
         notes.append("floor not seen and no table height: floor at the lowest reconstructed points")
 
-    surf_pts = pts_r[surface.inliers] * scale
+    # Footprint by region growing at the surface height, not just the tight RANSAC inliers: noisy
+    # depth splits a table into slabs, and the inliers of one slab under-cover it.
+    band = np.abs(pts_r[:, 2] - surface_h) * scale < 0.025
+    surf_pts = pts_r[band] * scale
+    if len(surf_pts) < surface.count:
+        surf_pts = pts_r[surface.inliers] * scale
     surf_pts = surf_pts[largest_component_xy(surf_pts, 0.02)]
     rect = min_area_rect(surf_pts[:, :2])
     c, yaw = np.array(rect["center"]), rect["yaw"]

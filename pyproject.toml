@@ -27,6 +27,8 @@ dependencies = [
 collision = ["coacd>=1.0.5"]
 # Feed-forward reconstruction on a CUDA GPU. Install the model repos too, see README.
 recon = ["torch>=2.4", "torchvision", "huggingface_hub"]
+# CPU reconstruction of real videos: COLMAP poses + MiDaS DPT depth (torch/timm) or MiDaS small (ONNX).
+colmap = ["pycolmap>=3.11", "onnxruntime>=1.18", "torch>=2.4", "timm==0.6.13"]
 # Gaussian splat background for photoreal rendering (CUDA).
 splat = ["torch>=2.4", "gsplat>=1.5"]
 # The scene-fixing agent loop.

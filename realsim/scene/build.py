@@ -52,10 +52,10 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     log = {"segmentation_notes": seg.notes, "objects": []}
 
     # Support surface: top slab plus legs (or a solid block if none were seen).
-    support_geoms = [_rect_box(rect, h - seg.surface_thickness, h)]
+    support_geoms = [_rect_box(rect, max(h - seg.surface_thickness, h * 0.5), h)]
     for leg in seg.legs:
         support_geoms.append(_rect_box(leg, 0.0, h - seg.surface_thickness))
-    if not seg.legs:
+    if not seg.legs and h - seg.surface_thickness > 0.05:
         inset = dict(rect, size=[max(0.05, rect["size"][0] - 0.1), max(0.05, rect["size"][1] - 0.1)])
         support_geoms.append(_rect_box(inset, 0.0, h - seg.surface_thickness))
     support = ObjectSpec(id="table", label="table", role="support", collision=support_geoms,

@@ -72,7 +72,10 @@ def get_backend(name: str, **kwargs) -> Backend:
     if name == "vggt":
         from realsim.recon.vggt import VGGTBackend
         return VGGTBackend(**kwargs)
+    if name == "colmap":
+        from realsim.recon.colmap_mono import ColmapMonoBackend
+        return ColmapMonoBackend(**kwargs)
     if name == "oracle":
         from realsim.recon.oracle import OracleBackend
         return OracleBackend(**kwargs)
-    raise ValueError(f"unknown reconstruction backend {name!r} (mapanything, vggt, oracle)")
+    raise ValueError(f"unknown reconstruction backend {name!r} (mapanything, vggt, colmap, oracle)")

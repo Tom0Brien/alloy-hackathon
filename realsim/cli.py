@@ -134,13 +134,13 @@ def splat(run: Path = typer.Option(...), iters: int = 7000):
 
 @app.command()
 def tasks(run: Path = typer.Option(...), tasks_file: Path = typer.Option(None, "--tasks"), res: str = "640x480",
-          fps: int = 30, use_splat: bool = typer.Option(False, "--splat")):
-    """Run robot tasks (auto-generated if no file) and record the onboard cameras."""
+          fps: int = 30, use_splat: bool = typer.Option(False, "--splat"), robot: str = "google_robot"):
+    """Run robot tasks (auto-generated if no file) and record the onboard cameras. --robot google_robot|panda"""
     from realsim.robot.tasks import load_tasks, run_tasks
 
     w, h = (int(v) for v in res.lower().split("x"))
     results = run_tasks(_run(run), load_tasks(tasks_file) if tasks_file else None, resolution=(w, h), fps=fps,
-                        splat=use_splat)
+                        splat=use_splat, robot=robot)
     _print([{"task": r["task"]["name"], "success": r["success"], "reasons": r["failure_reasons"],
              "place_error_m": r["place_error_m"]} for r in results])
 
@@ -161,17 +161,18 @@ def enhance(run: Path = typer.Option(...), task: str = "all", backend: str = "ge
 @app.command(name="all")
 def run_all(video: Path, run: Path = typer.Option(...), backend: str = "mapanything", table_height: float = None,
             use_agent: bool = typer.Option(True, "--agent/--no-agent"), enhance_backend: str = "gemini",
-            res: str = "640x480", fps: int = 30, capture_dir: Path = None):
+            res: str = "640x480", fps: int = 30, capture_dir: Path = None, robot: str = "google_robot",
+            scale: float = None):
     """Video -> scene -> (agent) -> robot tasks -> enhanced onboard video."""
     frames(video, run=run)
-    reconstruct(run=run, backend=backend, table_height=table_height, scale=None, capture_dir=capture_dir,
+    reconstruct(run=run, backend=backend, table_height=table_height, scale=scale, capture_dir=capture_dir,
                 checkpoint=None)
     build(run=run, coacd=True, atlas=2048)
     autofix(run=run)
     if use_agent:
         agent(run=run, model="claude-opus-5-5", max_turns=60, budget_usd=5.0)
     validate(run=run, render=True)
-    tasks(run=run, tasks_file=None, res=res, fps=fps, use_splat=False)
+    tasks(run=run, tasks_file=None, res=res, fps=fps, use_splat=False, robot=robot)
     enhance(run=run, task="all", backend=enhance_backend, keyframe_every=8, model=None, max_frames=None)
 
 

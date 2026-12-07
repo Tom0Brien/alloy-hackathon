@@ -109,7 +109,11 @@ def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect
             pts = np.concatenate([pts[kept], wp[low][ok]])
             cols = np.concatenate([cols[kept], wc[low][ok]])
             label = np.concatenate([label[kept], label[kept][nn[ok]]])
-        for g in range(len(groups)):
+        # Merge clusters whose surfaces come within 1.5 cm: open structures (LEGO, wire racks, chair
+        # backs) leave gaps wider than the voxel grid. Touching-but-separate objects can be split again
+        # by the agent; an object in five pieces cannot be grasped.
+        label = _merge_close(pts, label, len(groups), 0.015)
+        for g in np.unique(label[label >= 0]):
             c = _cluster(pts, cols, np.flatnonzero(label == g))
             if c.z_max - surface_height < min_object_height or max(c.rect["size"]) < 0.015:
                 continue
@@ -139,7 +143,9 @@ def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect
     if side.sum() > 50:
         thickness = float(np.clip(surface_height - np.percentile(rp[side, 2], 5), 0.015, 0.1))
 
-    elsewhere = band & ~_in_rect(rp[:, :2], surface_rect, 0.05)
+    # Obstacles: vertical structure away from the work surface. Points at the work surface's own height
+    # are excluded: they are the table continuing beyond its detected footprint, not something to avoid.
+    elsewhere = band & ~_in_rect(rp[:, :2], surface_rect, 0.05) & (np.abs(rp[:, 2] - surface_height) > 0.04)
     obstacles = []
     if elsewhere.sum() > 100:
         pts, cols = rp[elsewhere], rc[elsewhere]
@@ -150,6 +156,28 @@ def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect
                     continue
                 obstacles.append(Cluster(q, cols[idx][sub], rect, 0.0, float(np.percentile(q[:, 2], 99))))
     return Segmentation(surface_height, surface_rect, thickness, legs, objects, obstacles, notes)
+
+
+def _merge_close(points: np.ndarray, label: np.ndarray, n: int, dist: float) -> np.ndarray:
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    if n < 2:
+        return label
+    trees = [cKDTree(points[label == g]) for g in range(n)]
+    edges = []
+    for a in range(n):
+        for b in range(a + 1, n):
+            if trees[a].n and trees[b].n and trees[a].query(points[label == b], distance_upper_bound=dist)[0].min() < dist:
+                edges.append((a, b))
+    if not edges:
+        return label
+    e = np.array(edges)
+    _, comp = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
+    out = label.copy()
+    out[label >= 0] = comp[label[label >= 0]]
+    return out
 
 
 def box_split(points: np.ndarray, cell: float, min_fill: float = 0.55, depth: int = 0):

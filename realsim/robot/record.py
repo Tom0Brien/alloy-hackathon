@@ -42,7 +42,7 @@ class Recorder:
         # body id -> semantic class (robot / each object / background)
         self.body_class = np.zeros(model.nbody, np.uint8)
         robot_root = [i for i in range(model.nbody) if model.body(i).name.startswith("robot/") or
-                      model.body(i).name == "pedestal"]
+                      model.body(i).name == "robot_mount"]
         for b in range(model.nbody):
             root = b
             while root != 0 and root not in robot_root:
