@@ -37,6 +37,20 @@ def _patch_grid(rect: dict, z: float, color, cell: float = 0.01) -> trimesh.Trim
                            process=False)
 
 
+def _snap_to_plane(mesh: trimesh.Trimesh, z: float, tol: float, rect: dict | None) -> trimesh.Trimesh:
+    if len(mesh.vertices) == 0:
+        return mesh
+    v = mesh.vertices.copy()
+    near = np.abs(v[:, 2] - z) < tol
+    if rect is not None:
+        near &= _in_rect(v[:, :2], rect, 0.01)
+    v[near, 2] = z
+    out = trimesh.Trimesh(v, mesh.faces, process=False)
+    if hasattr(mesh.visual, "vertex_colors") and len(mesh.visual.vertex_colors) == len(v):
+        out.visual = trimesh.visual.ColorVisuals(out, vertex_colors=np.asarray(mesh.visual.vertex_colors))
+    return out
+
+
 def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas: int = 2048) -> SceneSpec:
     recon = Reconstruction.load(run.recon_npz)
     al = read_json(run.recon / "alignment.json")
@@ -114,8 +128,12 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     top_cols = np.asarray(work.visual.vertex_colors)[:, :3]
     on_top = np.abs(work.vertices[:, 2] - h) < 0.004
     table_color = np.median(top_cols[on_top], axis=0) if on_top.any() else np.array([128, 128, 128])
-    patches = [_patch_grid(dict(cl.rect, size=[cl.rect["size"][0] + 0.03, cl.rect["size"][1] + 0.03]),
-                           h - 0.0015, table_color) for cl in seg.objects]
+    # Planar regularisation: the desk top and the floor are planes, and per-frame depth noise makes them
+    # wavy. Snap mesh vertices that lie within a few centimetres of either plane onto it.
+    work_cut = _snap_to_plane(work_cut, h, 0.015, rect)
+    room_cut = _snap_to_plane(room_cut, 0.0, 0.03, None)
+    # One patch under the whole desk top (not just under objects): fills reconstruction holes too.
+    patches = [_patch_grid(rect, h - 0.002, table_color, cell=0.02)]
     work_bg = trimesh.util.concatenate([work_cut] + patches)
     bg_meshes, bg_textures = [], []
     for stem, mesh, faces in (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000)):
@@ -131,8 +149,8 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
                             notes="photo-textured static room; floor plane at z=0")
 
     lights = [Light(pos=[0.6, -0.8, h + 1.8], dir=list(-np.array([0.6, -0.8, 1.8]) / np.linalg.norm([0.6, -0.8, 1.8])),
-                    diffuse=[0.35, 0.35, 0.35], castshadow=True),
-              Light(pos=[-1.0, 1.0, h + 1.6], dir=[0.45, -0.45, -0.77], diffuse=[0.12, 0.12, 0.12], castshadow=False)]
+                    diffuse=[0.22, 0.22, 0.22], castshadow=True),
+              Light(pos=[-1.0, 1.0, h + 1.6], dir=[0.45, -0.45, -0.77], diffuse=[0.06, 0.06, 0.06], castshadow=False)]
     # Backdrop for whatever the reconstruction does not cover: the video's upper / lower average colour.
     H = recon.images.shape[1]
     sky_top = (recon.images[:, : H // 3].reshape(-1, 3).mean(0) / 255).round(3).tolist()

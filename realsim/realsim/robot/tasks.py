@@ -70,18 +70,61 @@ def auto_tasks(spec: SceneSpec, placement: Placement, robot: RobotDef | str | No
     return tasks
 
 
+def _add_observer(world, run: Run, spec: SceneSpec, placement: Placement, resolution) -> int | None:
+    """A camera at one of the capture video's own poses, framing the robot and the objects it will
+    handle. The scene matches reality best from viewpoints that were filmed, so this is the most
+    photoreal way to watch the robot (and enhancement can draw on that exact real frame)."""
+    from realsim.geometry import cam_pose_cv_to_mujoco, fovy_from_intrinsics
+    from realsim.recon.base import Reconstruction
+
+    if not run.recon_npz.exists():
+        return None
+    recon = Reconstruction.load(run.recon_npz)
+    H, W = recon.hw
+    targets = [np.array(o.pos) for o in spec.dynamic() if o.id in placement.reachable]
+    base_top = np.array([placement.pos[0], placement.pos[1], placement.pedestal_height + 0.4])
+    points = np.array(targets + [base_top, placement.shoulder])
+    best, best_score = None, -np.inf
+    for i in range(recon.n):
+        w2c = np.linalg.inv(recon.cam_to_world[i])
+        pc = points @ w2c[:3, :3].T + w2c[:3, 3]
+        if (pc[:, 2] <= 0.2).any():
+            continue
+        uv = pc[:, :2] / pc[:, 2:3] * np.diag(recon.K[i])[:2] + recon.K[i][:2, 2]
+        margin = np.minimum(np.minimum(uv[:, 0], W - uv[:, 0]) / W, np.minimum(uv[:, 1], H - uv[:, 1]) / H)
+        # Prefer views that keep the robot at a distance (it should not fill the frame) and see the
+        # targets from the front rather than over the robot's shoulder.
+        dist = float(np.linalg.norm(recon.cam_to_world[i][:3, 3][:2] - placement.pos[:2]))
+        behind = float(np.linalg.norm(recon.cam_to_world[i][:3, 3][:2] - np.mean(points[:-2, :2], 0)) < dist)
+        score = margin.min() + 0.2 * margin.mean() + 0.15 * min(dist, 2.5) + 0.1 * behind
+        if score > best_score:
+            best, best_score = i, score
+    if best is None:
+        return None
+    pos, quat = cam_pose_cv_to_mujoco(recon.cam_to_world[best])
+    w = resolution[0]
+    h = int(round(w * H / W / 16) * 16)          # video encoders pad to multiples of 16
+    world.worldbody.add_camera(name="observer", pos=list(pos), quat=list(quat),
+                               fovy=fovy_from_intrinsics(recon.K[best], H), resolution=[w, h])
+    return best
+
+
 class Rollout:
-    def __init__(self, run: Run, spec: SceneSpec, cameras=("head", "wrist"), fps: int = 30,
+    def __init__(self, run: Run, spec: SceneSpec, cameras=("head", "wrist", "observer"), fps: int = 30,
                  resolution=(640, 480), splat: bool = False, robot: RobotDef | str | None = None):
         self.run, self.spec = run, spec
         self.robot = robot if isinstance(robot, RobotDef) else get_robot(robot)
         world, self.placement = compose(run.scene / "scene.xml", spec, self.robot, wrist_res=resolution,
                                         head_res=resolution)
+        self.observer_frame = None
+        if "observer" in cameras:
+            self.observer_frame = _add_observer(world, run, spec, self.placement, resolution)
         self.model = world.compile()
         save(world, run.scene)
         self.data = mujoco.MjData(self.model)
         names = {self.model.camera(i).name for i in range(self.model.ncam)}
-        self.cameras = [c if c in names else f"robot/{c}" for c in cameras]
+        self.cameras = [c if c in names else f"robot/{c}" for c in cameras
+                        if c in names or f"robot/{c}" in names]
         self.fps = fps
         self.splat = None
         if splat:
@@ -185,7 +228,7 @@ class Rollout:
         result = {"task": task.__dict__, "success": not reasons, "failure_reasons": reasons,
                   "place_error_m": round(place_err, 4), "final_tilt_deg": round(tilt, 1),
                   "gripper_gap_after_close_m": round(gap_closed, 4), "others_moved_m": others_moved,
-                  "phases": phases, "cameras": cams, "robot": self.robot.name, "robot_base": self.placement.pos.tolist(),
+                  "phases": phases, "cameras": cams, "observer_keyframe": self.observer_frame, "robot": self.robot.name, "robot_base": self.placement.pos.tolist(),
                   "robot_yaw": self.placement.yaw, "sim_time_s": round(float(self.data.time), 2)}
         write_json(out_dir / "result.json", result)
         return result

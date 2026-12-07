@@ -107,6 +107,29 @@ def _smooth_labels(mesh: trimesh.Trimesh, scores: np.ndarray, labels: np.ndarray
     return labels
 
 
+def _deglare(mesh, recon, frames, scores, gains, sigma: float = 28.0) -> np.ndarray:
+    """Down-weight views whose colour for a face departs from the median over all views of it.
+    Specular glare (a window reflected in a glossy desk) and passing people are view-specific, while
+    the surface's real colour is what most views agree on."""
+    centroids = mesh.triangles_center
+    n, F = scores.shape
+    cols = np.full((n, F, 3), np.nan, np.float32)
+    for k, i in enumerate(frames):
+        vis = np.flatnonzero(scores[k] > 0)
+        if len(vis) == 0:
+            continue
+        w2c = np.linalg.inv(recon.cam_to_world[i])
+        pc = centroids[vis] @ w2c[:3, :3].T + w2c[:3, 3]
+        u = (pc[:, 0] / pc[:, 2] * recon.K[i][0, 0] + recon.K[i][0, 2]).astype(int)
+        v = (pc[:, 1] / pc[:, 2] * recon.K[i][1, 1] + recon.K[i][1, 2]).astype(int)
+        cols[k, vis] = recon.images[i][v, u].astype(np.float32) / gains[k]
+    counts = (~np.isnan(cols[..., 0])).sum(0)
+    med = np.nanmedian(np.where(counts[None, :, None] >= 3, cols, np.nan), axis=0)
+    dev = np.linalg.norm(cols - med[None], axis=2)
+    penalty = np.where(np.isnan(dev), 1.0, np.exp(-(np.nan_to_num(dev) / sigma) ** 2))
+    return (scores * np.maximum(penalty, 1e-3)).astype(np.float32)
+
+
 def _exposure_gains(mesh, recon, frames, scores) -> np.ndarray:
     """Per-frame RGB gains so shared faces agree (log-domain least squares, mean gain fixed at 1)."""
     centroids = mesh.triangles_center
@@ -195,10 +218,11 @@ def bake(mesh: trimesh.Trimesh, recon: Reconstruction, out_obj: Path, atlas: int
 
     frames = list(np.linspace(0, recon.n - 1, min(recon.n, max_frames)).round().astype(int))
     scores = _face_visibility(mesh, recon, frames)
+    gains = _exposure_gains(mesh, recon, frames, scores)
+    scores = _deglare(mesh, recon, frames, scores, gains)
     labels = scores.argmax(0)
     seen = scores.max(0) > 0
     labels = _smooth_labels(mesh, scores, labels)
-    gains = _exposure_gains(mesh, recon, frames, scores)
     H, W = recon.hw
     pad = 6
 

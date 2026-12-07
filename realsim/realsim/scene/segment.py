@@ -148,13 +148,9 @@ def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect
     elsewhere = band & ~_in_rect(rp[:, :2], surface_rect, 0.05) & (np.abs(rp[:, 2] - surface_height) > 0.04)
     obstacles = []
     if elsewhere.sum() > 100:
-        pts, cols = rp[elsewhere], rc[elsewhere]
-        for idx in _components(pts, 0.04, dilate=0, min_points=150, dims=2):
-            for rect, sub in box_split(pts[idx], 0.04):
-                q = pts[idx][sub]
-                if len(q) < 60:
-                    continue
-                obstacles.append(Cluster(q, cols[idx][sub], rect, 0.0, float(np.percentile(q[:, 2], 99))))
+        for rect, idx in grid_cover(rp[elsewhere], 0.1, min_points=25):
+            q = rp[elsewhere][idx]
+            obstacles.append(Cluster(q, rc[elsewhere][idx], rect, 0.0, float(np.percentile(q[:, 2], 98))))
     return Segmentation(surface_height, surface_rect, thickness, legs, objects, obstacles, notes)
 
 
@@ -177,6 +173,45 @@ def _merge_close(points: np.ndarray, label: np.ndarray, n: int, dist: float) -> 
     _, comp = connected_components(coo_matrix((np.ones(len(e)), (e[:, 0], e[:, 1])), shape=(n, n)), directed=False)
     out = label.copy()
     out[label >= 0] = comp[label[label >= 0]]
+    return out
+
+
+def grid_cover(points: np.ndarray, cell: float, min_points: int = 20):
+    """Exact rectangle cover of a 2D occupancy grid: runs of occupied cells along x, merged with
+    identical runs in the next row. Unlike one box per cluster, it never covers empty floor, so an
+    obstacle box can't swallow the table next to it. Yields (rect, point indices)."""
+    lo = points[:, :2].min(0)
+    ij = np.floor((points[:, :2] - lo) / cell).astype(int)
+    shape = ij.max(0) + 1
+    count = np.zeros(shape, int)
+    np.add.at(count, (ij[:, 0], ij[:, 1]), 1)
+    occ = count >= max(3, min_points // 8)
+    rects, open_runs = [], {}
+    for y in range(shape[1] + 1):
+        runs = set()
+        if y < shape[1]:
+            col = occ[:, y]
+            x = 0
+            while x < shape[0]:
+                if col[x]:
+                    x0 = x
+                    while x < shape[0] and col[x]:
+                        x += 1
+                    runs.add((x0, x))
+                else:
+                    x += 1
+        for run in list(open_runs):
+            if run not in runs:
+                rects.append((run[0], run[1], open_runs.pop(run), y))
+        for run in runs:
+            open_runs.setdefault(run, y)
+    out = []
+    for x0, x1, y0, y1 in rects:
+        sel = np.flatnonzero((ij[:, 0] >= x0) & (ij[:, 0] < x1) & (ij[:, 1] >= y0) & (ij[:, 1] < y1))
+        if len(sel) < min_points:
+            continue
+        center = lo + (np.array([x0 + x1, y0 + y1]) / 2) * cell
+        out.append(({"center": center.tolist(), "size": [(x1 - x0) * cell, (y1 - y0) * cell], "yaw": 0.0}, sel))
     return out
 
 

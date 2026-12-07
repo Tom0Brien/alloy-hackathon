@@ -36,6 +36,9 @@ def enhance_camera(run: Run, task: str, camera: str, backend: str = "classical",
     fps = meta["fps"]
     rec = np.load(tdir / f"{camera}.npz")
     sim = [np.asarray(f) for f in imageio.get_reader(tdir / f"{camera}.mp4")]
+    dh, dw = rec["depth"].shape[1:3]
+    if sim and sim[0].shape[:2] != (dh, dw):           # encoder padding: match the depth/seg frames
+        sim = [cv2.resize(f, (dw, dh), interpolation=cv2.INTER_AREA) for f in sim]
     n = min(len(sim), len(rec["t"]), max_frames or 10 ** 9)
     recon = Reconstruction.load(run.recon_npz)
     K = rec["K"]

@@ -10,6 +10,13 @@ those camera feeds **photoreal**.
 scene rendered from the same camera. 3: the Google Robot's head and wrist cameras during a
 pick-and-place. 4: the same frames with real video pixels reprojected in, before any image model.*
 
+![your desk: IMG_2125](docs/desk_img2125.jpg)
+
+*The hackathon desk (IMG_2125, 14 s iPhone walkaround), CPU path. From left: a frame from the video;
+the reconstructed MuJoCo scene from the same camera; the Google Robot picking up the Red Bull can, seen
+from one of the video's own camera poses with real video pixels reprojected in; its wrist camera
+holding the can.*
+
 ![real video: Mip-NeRF 360 kitchen](docs/kitchen_real.jpg)
 
 *Real video (Mip-NeRF 360 "kitchen", CPU path: COLMAP + MiDaS DPT). From left: a real frame; the
@@ -112,6 +119,34 @@ What happened on the kitchen video (CPU, about 5 minutes end to end):
 
 Real video is much harder than the synthetic scene. Expect to use the agent and a GPU backend for
 production scenes.
+
+### The hackathon desk (IMG_2125)
+
+```bash
+realsim all IMG_2125.MOV --run runs/desk --backend colmap --table-height 0.74 --no-agent \
+    --enhance-backend classical --res 512x384 --fps 15
+```
+
+The video is not committed: it shows people. The 0.74 m desk height comes from the hackathon capture
+(`captures/img-2125`, `floor_z = -0.74`). Results, CPU, about 12 minutes end to end:
+- **Reconstruction:** COLMAP registered 48/48 keyframes (0.54 px).
+- **Scale:** came from the desk height with the floor in view. The desk measures 1.43 × 0.88 m against the team's 1.60 × 0.80 m.
+- **Validation:** no physics issues. Depth error 2.6%, PSNR 14.6 dB, SSIM 0.41.
+- **Robot:** the Google Robot picks up the Red Bull can and places it within 1.0 cm.
+- **Failed tasks:** the Coke can (only half of it was reconstructed, so it slips) and a small 3–6 cm item it fails to lift.
+
+What made real footage work (all general fixes, not tuned to this video):
+- **Gravity:** taken from the cameras' horizontal image axes (phones are held without roll).
+- **Plane search:** clears a wide band per plane, so noisy desk "slabs" don't hide the floor.
+- **Obstacles:** an exact grid cover, so boxes never swallow the desk next to them.
+- **Glare rejection:** view selection uses photo-consistency (median colour), which removes window reflections in the glossy desk.
+- **Flat surfaces:** desk and floor vertices are snapped onto their planes, with a full textured patch under the desk.
+- **Lighting:** baked textures stay near 1× brightness, and robot materials get some self-illumination.
+- **Observer camera:** placed at one of the video's own poses. The twin matches reality best from viewpoints that were filmed, so this is the most realistic way to watch the robot.
+
+The robot's own head and wrist views look down on surfaces the walkaround only saw at shallow
+angles, so their textures stretch. That is where an image model (`--enhance-backend gemini`) or a
+GPU reconstruction pays off most.
 
 ## Real capture (GPU)
 

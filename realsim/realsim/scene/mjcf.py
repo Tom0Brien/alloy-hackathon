@@ -118,7 +118,7 @@ def build_mjcf(spec: SceneSpec, scene_dir: Path, extra_assets: str = "", extra_w
   <visual>
     <global offwidth="{w}" offheight="{h}"/>
     <quality shadowsize="4096" offsamples="8"/>
-    <headlight ambient="0.12 0.12 0.12" diffuse="0.15 0.15 0.15" specular="0 0 0"/>
+    <headlight ambient="0.04 0.04 0.04" diffuse="0.04 0.04 0.04" specular="0 0 0"/>
     <map znear="0.001" zfar="60"/>
   </visual>
   <asset>

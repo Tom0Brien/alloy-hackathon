@@ -218,6 +218,10 @@ def compose(scene_xml: Path, spec: SceneSpec, robot: RobotDef | str | None = Non
     arm = mujoco.MjSpec.from_file(str(menagerie_dir() / robot.xml))
     if robot.tune:
         robot.tune(arm)
+    # The scene's lights are dim on purpose (photo textures already contain the real lighting), so give
+    # the robot's own materials some self-illumination to keep it at a natural brightness.
+    for mat in arm.materials:
+        mat.emission = max(mat.emission, 0.45)
     arm.body(robot.tcp_body).add_site(name="tcp", pos=list(robot.tcp_offset), size=[0.005, 0, 0], rgba=[1, 0, 0, 0],
                                       group=5)
 
