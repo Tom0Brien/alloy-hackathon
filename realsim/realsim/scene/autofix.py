@@ -92,17 +92,23 @@ def autofix(run: Run, rounds: int = 3) -> list[str]:
     # Last resort: an object that still does not come to rest (interpenetrating reconstruction pieces
     # launch each other) is frozen as static scenery, so the robot's scene starts calm. Logged so the
     # agent can revisit it with a better collider.
+    # Repeat: freezing one object can leave a neighbour that it was propping up, or overlapping, moving.
     spec = SceneSpec.load(run.scene_json)
-    write_outputs(spec, run)
-    report = physics_check(run.scene / "scene.xml", spec)
     frozen = []
-    for o in spec.dynamic():
-        st = report["objects"].get(o.id)
-        if st and (st["slide_m"] > 0.02 or st["rotation_deg"] > 10 or abs(st["drop_m"]) > 0.03):
-            o.role = "static"
-            o.source = "autofix"
-            frozen.append(f"{o.id}: frozen as static (still moving after fixes: slide {st['slide_m']} m, "
-                          f"rot {st['rotation_deg']} deg)")
+    for _ in range(3):
+        write_outputs(spec, run)
+        report = physics_check(run.scene / "scene.xml", spec)
+        new = []
+        for o in spec.dynamic():
+            st = report["objects"].get(o.id)
+            if st and (st["slide_m"] > 0.02 or st["rotation_deg"] > 10 or abs(st["drop_m"]) > 0.03):
+                o.role = "static"
+                o.source = "autofix"
+                new.append(f"{o.id}: frozen as static (still moving after fixes: slide {st['slide_m']} m, "
+                           f"rot {st['rotation_deg']} deg)")
+        frozen += new
+        if not new:
+            break
     if frozen:
         spec.save(run.scene_json, note="autofix: " + "; ".join(frozen))
         changes += frozen

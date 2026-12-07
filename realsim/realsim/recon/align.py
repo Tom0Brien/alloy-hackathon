@@ -237,6 +237,12 @@ def align(recon: Reconstruction, table_height: float | None = None, known_scale:
         raise RuntimeError("reconstruction is not metric: pass --table-height (with the floor in view) "
                            "or --scale")
 
+    if floor_seen and known_scale is not None and (surface_h - lowest_h) * scale < 0.55:
+        # With an independent scale, a "floor" only ~0.3-0.5 m under a desk is chair seats or a
+        # shelf, not the floor (dark carpet is often barely reconstructed).
+        notes.append(f"lowest plane only {(surface_h - lowest_h) * scale:.2f} m below the surface at the "
+                     f"measured scale: not the floor")
+        floor_seen = False
     if floor_seen:
         floor_z = lowest_h * scale
     elif table_height is not None:

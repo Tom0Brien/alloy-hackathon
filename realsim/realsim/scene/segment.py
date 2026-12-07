@@ -168,8 +168,8 @@ CLASS_PRIORS = {                     # role, graspable, mass (kg) for labelled o
 ROUND = {"cup": 0.16, "bottle": 0.32, "wine glass": 0.25, "vase": 0.4}   # max plausible height (m)
 
 
-RADIUS = {"cup": (0.028, 0.045), "bottle": (0.03, 0.045), "wine glass": (0.03, 0.05), "vase": (0.04, 0.09)}
-MIN_HEIGHT = {"cup": 0.08, "bottle": 0.15, "wine glass": 0.1, "vase": 0.1}
+RADIUS = {"cup": (0.024, 0.036), "bottle": (0.03, 0.045), "wine glass": (0.03, 0.05), "vase": (0.04, 0.09)}
+MIN_HEIGHT = {"cup": 0.11, "bottle": 0.18, "wine glass": 0.1, "vase": 0.1}
 
 
 def _fit_upright_cylinder(V: np.ndarray, core: np.ndarray, h: float, max_height: float, label: str = "cup"):
@@ -190,7 +190,7 @@ def _fit_upright_cylinder(V: np.ndarray, core: np.ndarray, h: float, max_height:
     dens = np.array([len(x) for x in t.query_ball_point(low[:, :2], rmax)])
     c = np.median(low[dens >= np.percentile(dens, 90)][:, :2], axis=0)
     d_low = np.linalg.norm(low[:, :2] - c, axis=1)
-    r = float(np.clip(np.percentile(d_low[d_low < rmax + 0.01], 85) if np.any(d_low < rmax + 0.01) else rmin, rmin, rmax))
+    r = float(np.clip(np.percentile(d_low[d_low < rmax + 0.01], 70) if np.any(d_low < rmax + 0.01) else rmin, rmin, rmax))
     d = np.linalg.norm(V[:, :2] - c, axis=1)
     col = np.sort(V[(d < r) & (V[:, 2] > h + 0.003) & (V[:, 2] < h + max_height + 0.05), 2])
     if len(col) < 10:

@@ -151,13 +151,24 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
             dynamic = False
         else:                      # geometry only: small things are movable
             dynamic = max(size[:2]) < 0.45 and size[2] < 0.45
+        sels = None
+        if pages is not None:
+            sels = [np.flatnonzero(_object_faces(page, cl, h, model.pos[2] + model.height / 2)) for page in pages]
+            if getattr(cl, "shape", None) and cl.shape["type"] == "cylinder":
+                # Put the fitted cylinder where the object's own visual faces are, so the gripper closes
+                # on what the camera sees, not on an invisible collider beside it.
+                vx = np.concatenate([page["v"][page["f"][sel]].reshape(-1, 3)
+                                     for page, sel in zip(pages, sels) if len(sel)] or [np.zeros((0, 3))])
+                band = vx[(vx[:, 2] > h + 0.01) & (vx[:, 2] < h + min(0.06, model.height * 0.6))]
+                if len(band) > 30:
+                    model.pos[:2] = np.median(band[:, :2], axis=0)
         geoms, how = om.collision_geoms(model, assets, oid, use_coacd and dynamic)
         body = homogeneous(quat_to_mat(yaw_quat(model.yaw)), model.pos)
         if pages is not None:
             # Visual = the object's own faces of the photogrammetry mesh, with their texture.
             vis_meshes, vis_textures = [], []
             for pk, page in enumerate(pages):
-                sel = np.flatnonzero(_object_faces(page, cl, h, model.pos[2] + model.height / 2))
+                sel = sels[pk]
                 if len(sel) == 0 or page["texture"] is None:
                     continue
                 _write_piece(assets / f"{oid}_p{pk}.obj", page, sel, np.linalg.inv(body))
@@ -216,7 +227,9 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     work_cut = _snap_to_plane(work_cut, h, 0.015, rect)
     room_cut = _snap_to_plane(room_cut, 0.0, 0.03, None)
     # One patch under the whole desk top (not just under objects): fills reconstruction holes too.
-    patches = [_patch_grid(rect, h - 0.002, table_color, cell=0.02)]
+    # With photogrammetry the desk mesh itself is the surface; the patch sits 1.2 cm under it so it only
+    # shows through holes (at 2 mm it poked through MVS noise and turned the desk into baked glare).
+    patches = [_patch_grid(rect, h - (0.012 if pages is not None else 0.002), table_color, cell=0.02)]
     work_bg = trimesh.util.concatenate([work_cut] + patches)
     bg_meshes, bg_textures = [], []
     bake_sets = (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000))

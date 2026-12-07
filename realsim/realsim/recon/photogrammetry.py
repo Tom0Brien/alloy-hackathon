@@ -14,6 +14,7 @@ Outputs, in the aligned metric frame (floor z = 0):
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 import subprocess
@@ -185,6 +186,23 @@ def _colored(parts: list[TexturedPart]) -> trimesh.Trimesh:
     return trimesh.util.concatenate(meshes)
 
 
+def _cached_detections(run: Run, recon) -> list:
+    """YOLO masks on every second keyframe, cached (they do not depend on the alignment)."""
+    import pickle
+
+    path = run.recon / "detections_s2.pkl"
+    if path.exists():
+        return pickle.loads(path.read_bytes())
+    try:
+        from realsim.recon.instances import detect
+
+        dets = detect(recon, conf=0.3, stride=2)
+    except ImportError:                      # ultralytics not installed: no instances, no scale check
+        return []
+    path.write_bytes(pickle.dumps(dets))
+    return dets
+
+
 def reconstruct_photogrammetry(run: Run, video: Path | None = None, max_frames: int = 120,
                                table_height: float | None = None, scale: float | None = None,
                                threads: int = 0, refine: bool = False, recon_side: int = 1024) -> dict:
@@ -232,10 +250,30 @@ def reconstruct_photogrammetry(run: Run, video: Path | None = None, max_frames: 
                            conf=(depth > 0).astype(np.float32), frame_files=frame_files, metric=False,
                            backend="photogrammetry")
 
+    raw = copy.deepcopy(recon)
     al = align(recon, table_height=table_height, known_scale=scale)
     recon.apply_similarity(al.transform, al.scale)
+    # Check the scale against the objects in the scene (laptops, phones, bottles, mice, cans): the
+    # table-height rule silently mistakes chair seats for the floor. Detections are scale-free and
+    # are reused for the instance lifting below.
+    dets = _cached_detections(run, recon)
+    scale_report = None
+    if scale is None and dets:
+        from realsim.recon.metric import estimate_scale_correction
+
+        scale_report = estimate_scale_correction(recon, dets, 2, al.work_surface_height)
+        corr = scale_report.get("correction")
+        lo, hi = scale_report["camera_check_correction_range"]
+        if corr and abs(np.log(corr)) > np.log(1.15) and lo * 0.8 <= corr <= hi * 1.25:
+            recon = raw
+            al = align(recon, table_height=table_height or 0.74, known_scale=al.scale * corr)
+            al.notes.append(f"scale corrected x{corr:.3f} from object sizes ({scale_report['votes']} votes)")
+            recon.apply_similarity(al.transform, al.scale)
+            scale_report["applied"] = True
+        elif corr:
+            scale_report["applied"] = False
     recon.save(run.recon_npz)
-    write_json(run.recon / "alignment.json", al.to_json())
+    write_json(run.recon / "alignment.json", {**al.to_json(), "scale_check": scale_report})
 
     # Same similarity for the textured mesh; write it (with its atlases) into recon/textured/.
     T = al.transform @ homogeneous(np.eye(3) * al.scale, np.zeros(3))
@@ -274,8 +312,9 @@ def reconstruct_photogrammetry(run: Run, video: Path | None = None, max_frames: 
         from realsim.recon.instances import detect, lift
         V = np.asarray(work.vertices)
         above = np.flatnonzero(V[:, 2] > h + 0.008)
-        dets = detect(recon, conf=0.3, stride=2)
-        inst = lift(recon, V[above], dets, stride=2)
+        if not dets:
+            raise ImportError
+        inst = lift(recon, V[above], dets, stride=2, assoc_dist=0.04)
         np.savez_compressed(run.recon / "instances.npz", labels=np.array([i.label for i in inst]),
                             scores=np.array([i.score for i in inst]), views=np.array([i.views for i in inst]),
                             **{f"points_{k}": V[above][i.vertex_ids].astype(np.float32) for k, i in enumerate(inst)})
