@@ -61,6 +61,22 @@ def sample_points(recon: Reconstruction, per_view: int = 20000, conf_quantile: f
     return pts, cols
 
 
+def gravity_hint(recon: Reconstruction) -> np.ndarray:
+    """Up direction from how people hold cameras: without roll, every camera's image x-axis is
+    horizontal, so up is the direction most perpendicular to all of them. (Averaging the image-up
+    vectors instead tilts toward the viewing direction when the camera looks down at a desk.)"""
+    xs = recon.cam_to_world[:, :3, 0]
+    _, sv, vt = np.linalg.svd(xs, full_matrices=False)
+    up = vt[-1]
+    mean_up = -recon.cam_to_world[:, :3, 1].mean(0)    # OpenCV y points down
+    if np.dot(up, mean_up) < 0:
+        up = -up
+    # Degenerate when all x-axes are parallel (camera only translated): fall back to the mean.
+    if sv[-2] < 0.2 * sv[0] or recon.n < 3:
+        up = mean_up
+    return up / np.linalg.norm(up)
+
+
 def ransac_plane(pts: np.ndarray, up: np.ndarray, max_angle_deg: float, thresh: float, iters: int,
                  rng: np.random.Generator) -> Plane | None:
     if len(pts) < 50:
@@ -96,8 +112,8 @@ def ransac_plane(pts: np.ndarray, up: np.ndarray, max_angle_deg: float, thresh: 
     return Plane(n, d, inl)
 
 
-def horizontal_planes(pts: np.ndarray, up: np.ndarray, thresh: float, max_planes: int = 5,
-                      min_frac: float = 0.01, seed: int = 0) -> list[Plane]:
+def horizontal_planes(pts: np.ndarray, up: np.ndarray, thresh: float, max_planes: int = 8,
+                      min_frac: float = 0.005, seed: int = 0) -> list[Plane]:
     rng = np.random.default_rng(seed)
     remaining = np.arange(len(pts))
     planes = []
@@ -107,7 +123,10 @@ def horizontal_planes(pts: np.ndarray, up: np.ndarray, thresh: float, max_planes
             break
         plane.inliers = remaining[plane.inliers]
         planes.append(plane)
-        remaining = np.setdiff1d(remaining, plane.inliers)
+        # Remove a band 3x wider than the inlier threshold: noisy depth makes a surface look like several
+        # parallel slabs, which would otherwise use up every plane slot before the floor is found.
+        band = np.abs(pts[remaining] @ plane.normal - plane.offset) < 3 * thresh
+        remaining = remaining[~band]
     return planes
 
 
@@ -166,9 +185,7 @@ def align(recon: Reconstruction, table_height: float | None = None, known_scale:
           plane_thresh: float = 0.012) -> Alignment:
     notes = []
     pts, _ = sample_points(recon)
-    ups = -recon.cam_to_world[:, :3, 1]            # OpenCV y points down
-    up = ups.mean(0)
-    up /= np.linalg.norm(up)
+    up = gravity_hint(recon)
 
     # Scale-free threshold: relative to scene size if the model is not metric.
     extent = np.percentile(np.linalg.norm(pts - np.median(pts, 0), axis=1), 90)

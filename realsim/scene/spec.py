@@ -90,7 +90,7 @@ class SceneSpec(BaseModel):
     lights: list[Light] = Field(default_factory=list)
     sky_top: list[float] = Field(default_factory=lambda: [0.8, 0.8, 0.8])     # unreconstructed backdrop
     sky_bottom: list[float] = Field(default_factory=lambda: [0.5, 0.5, 0.5])
-    baked_emission: float = 0.65       # how much baked texture shows unlit; the rest comes from lights
+    baked_emission: float = 0.78       # how much baked texture shows unlit; the rest comes from lights
     timestep: float = 0.002
     history: list[str] = Field(default_factory=list)
 
