@@ -35,6 +35,8 @@ splat = ["torch>=2.4", "gsplat>=1.5"]
 agent = ["claude-agent-sdk>=0.2", "anthropic>=0.60"]
 # Image-model enhancement backends.
 enhance = ["google-genai>=1.30", "openai>=2.0"]
+# 2D instance masks (YOLOv8-seg) lifted to 3D for the photogrammetry path.
+instances = ["ultralytics>=8.3"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]

@@ -161,7 +161,7 @@ def task_candidates(spec: SceneSpec, robot: RobotDef) -> list:
     return out
 
 
-def choose_placement(spec: SceneSpec, robot: RobotDef) -> Placement:
+def choose_placement(spec: SceneSpec, robot: RobotDef, prefer: list[str] | None = None) -> Placement:
     support = spec.supports()[0]
     top = support.collision[0]
     cx, cy, zc = top.pos
@@ -174,11 +174,13 @@ def choose_placement(spec: SceneSpec, robot: RobotDef) -> Placement:
     for edge, normal, along, half_along, yaw_local in (("+x", (1, 0), (0, 1), hy, np.pi), ("-x", (-1, 0), (0, 1), hy, 0.0),
                                                       ("+y", (0, 1), (1, 0), hx, -np.pi / 2), ("-y", (0, -1), (1, 0), hx, np.pi / 2)):
         half_n = hx if edge.endswith("x") else hy
-        for t in np.linspace(-0.5, 0.5, 5) * max(half_along * 2 - 0.3, 0):
+        for t in np.linspace(-0.5, 0.5, 15) * max(half_along * 2 - 0.3, 0):
             local = np.array(normal) * (half_n + s) + np.array(along) * t
             candidates.append((f"{edge}@{t:+.2f}", np.array([cx, cy]) + R @ local, yaw0 + yaw_local))
     graspable = task_candidates(spec, robot)
-    obstacles = [o for o in spec.objects if o.role == "static"]
+    # Only things standing on the floor block the base; laptops on the desk do not.
+    obstacles = [o for o in spec.objects if o.role == "static" and o is not support
+                 and o.pos[2] - o.half_extents()[2] < height - 0.05]
     best = None
     for edge, xy, yaw in candidates:
         Ry = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
@@ -188,6 +190,10 @@ def choose_placement(spec: SceneSpec, robot: RobotDef) -> Placement:
         clear = all(np.linalg.norm(np.array(o.pos[:2]) - xy) > np.linalg.norm(o.half_extents()[:2]) + robot.footprint
                     for o in obstacles)
         score = len(reachable) - 0.05 * float(np.mean(dists) if dists else 0) + (0 if clear else -100)
+        if prefer:
+            # Tasks name their objects: reach those first, and prefer them close to the shoulder.
+            pd = [d for o, d in zip(graspable, dists) if o.id in prefer]
+            score += 10 * sum(d < robot.reach for d in pd) - 4.0 * float(np.mean([abs(d - 0.45) for d in pd]) if pd else 0)
         if best is None or score > best[0]:
             z = height if robot.mount == "pedestal" else 0.0
             best = (score, Placement(np.array([xy[0], xy[1], z]), float(yaw), float(height), edge, reachable,
@@ -208,12 +214,12 @@ def _xyaxes(look) -> list[float]:
 
 
 def compose(scene_xml: Path, spec: SceneSpec, robot: RobotDef | str | None = None, placement: Placement | None = None,
-            wrist_res=(640, 480), head_res=(640, 480)):
+            wrist_res=(640, 480), head_res=(640, 480), prefer: list[str] | None = None):
     """Returns (MjSpec, Placement). Robot names are prefixed `robot/`."""
     import mujoco
 
     robot = robot if isinstance(robot, RobotDef) else get_robot(robot)
-    placement = placement or choose_placement(spec, robot)
+    placement = placement or choose_placement(spec, robot, prefer)
     world = mujoco.MjSpec.from_file(str(scene_xml))
     arm = mujoco.MjSpec.from_file(str(menagerie_dir() / robot.xml))
     if robot.tune:

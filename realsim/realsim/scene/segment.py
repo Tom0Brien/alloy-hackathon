@@ -23,6 +23,7 @@ class Cluster:
     rect: dict                    # footprint: center, size, yaw
     z_min: float
     z_max: float
+    shape: dict | None = None     # class-conditioned primitive fit (e.g. an upright cylinder for cans)
 
 
 @dataclass
@@ -68,7 +69,7 @@ def _in_rect(xy: np.ndarray, rect: dict, margin: float = 0.0) -> np.ndarray:
 
 def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect: dict, surface_height: float,
             min_object_height: float = 0.012, max_object_height: float = 0.5,
-            seed_height: float = 0.012) -> Segmentation:
+            seed_height: float = 0.012, merge_dist: float = 0.015) -> Segmentation:
     notes = []
     # Dense surface samples carry colour and are evenly spread (vertices bunch up at creases).
     wp, wf = trimesh.sample.sample_surface_even(work_mesh, min(400_000, len(work_mesh.faces) * 2), seed=0)
@@ -112,7 +113,7 @@ def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect
         # Merge clusters whose surfaces come within 1.5 cm: open structures (LEGO, wire racks, chair
         # backs) leave gaps wider than the voxel grid. Touching-but-separate objects can be split again
         # by the agent; an object in five pieces cannot be grasped.
-        label = _merge_close(pts, label, len(groups), 0.015)
+        label = _merge_close(pts, label, len(groups), merge_dist)
         for g in np.unique(label[label >= 0]):
             c = _cluster(pts, cols, np.flatnonzero(label == g))
             if c.z_max - surface_height < min_object_height or max(c.rect["size"]) < 0.015:
@@ -152,6 +153,110 @@ def segment(work_mesh: trimesh.Trimesh, room_mesh: trimesh.Trimesh, surface_rect
             q = rp[elsewhere][idx]
             obstacles.append(Cluster(q, rc[elsewhere][idx], rect, 0.0, float(np.percentile(q[:, 2], 98))))
     return Segmentation(surface_height, surface_rect, thickness, legs, objects, obstacles, notes)
+
+
+CLASS_PRIORS = {                     # role, graspable, mass (kg) for labelled objects
+    "bottle": ("dynamic", True, 0.5), "cup": ("dynamic", True, 0.3), "wine glass": ("dynamic", True, 0.2),
+    "mouse": ("dynamic", True, 0.1), "cell phone": ("dynamic", True, 0.2), "remote": ("dynamic", True, 0.15),
+    "banana": ("dynamic", True, 0.15), "apple": ("dynamic", True, 0.2), "orange": ("dynamic", True, 0.2),
+    "bowl": ("dynamic", False, 0.4), "book": ("dynamic", False, 0.6), "scissors": ("dynamic", True, 0.1),
+    "laptop": ("static", False, 1.5), "keyboard": ("static", False, 0.8), "tv": ("static", False, 5.0),
+    "backpack": ("static", False, 3.0), "potted plant": ("static", False, 2.0),
+}
+
+
+ROUND = {"cup": 0.16, "bottle": 0.32, "wine glass": 0.25, "vase": 0.4}   # max plausible height (m)
+
+
+RADIUS = {"cup": (0.028, 0.045), "bottle": (0.03, 0.045), "wine glass": (0.03, 0.05), "vase": (0.04, 0.09)}
+MIN_HEIGHT = {"cup": 0.08, "bottle": 0.15, "wine glass": 0.1, "vase": 0.1}
+
+
+def _fit_upright_cylinder(V: np.ndarray, core: np.ndarray, h: float, max_height: float, label: str = "cup"):
+    """Upright cylinder for round objects. Axis from the mesh just above the desk near the instance,
+    radius from the radial profile there (clamped to the class's plausible range), height from the
+    column of mesh above the axis: walk up from the desk and stop at the first vertical gap, which
+    separates the object's lid from whatever is behind or above it in the masks."""
+    rmin, rmax = RADIUS.get(label, (0.02, 0.07))
+    c0 = np.median(core[:, :2], axis=0)
+    band = (V[:, 2] > h + 0.01) & (V[:, 2] < h + 0.06) & (np.linalg.norm(V[:, :2] - c0, axis=1) < 0.08)
+    low = V[band]
+    if len(low) < 15:
+        return None
+    # Refine the axis: densest disc of radius ~rmax among the low points.
+    from scipy.spatial import cKDTree
+
+    t = cKDTree(low[:, :2])
+    dens = np.array([len(x) for x in t.query_ball_point(low[:, :2], rmax)])
+    c = np.median(low[dens >= np.percentile(dens, 90)][:, :2], axis=0)
+    d_low = np.linalg.norm(low[:, :2] - c, axis=1)
+    r = float(np.clip(np.percentile(d_low[d_low < rmax + 0.01], 85) if np.any(d_low < rmax + 0.01) else rmin, rmin, rmax))
+    d = np.linalg.norm(V[:, :2] - c, axis=1)
+    col = np.sort(V[(d < r) & (V[:, 2] > h + 0.003) & (V[:, 2] < h + max_height + 0.05), 2])
+    if len(col) < 10:
+        return None
+    top = float(col[-1])
+    gaps = np.flatnonzero(np.diff(col) > 0.02)
+    for g in gaps:
+        if col[g] - h >= MIN_HEIGHT.get(label, 0.05) * 0.8:
+            top = float(col[g])
+            break
+    height = float(np.clip(top - h, MIN_HEIGHT.get(label, 0.05), max_height))
+    top = h + height
+    idx = np.flatnonzero((d < r + 0.006) & (V[:, 2] <= top + 0.005))
+    if len(idx) < 20:
+        return None
+    return V[idx], idx, {"type": "cylinder", "center": c.tolist(), "radius": r, "height": height}
+
+
+def clusters_from_instances(path, mesh: trimesh.Trimesh, surface_height: float) -> list[tuple[str, float, Cluster]]:
+    """Labelled clusters from lifted 2D instance masks, trimmed to a robust core (mask bleed lands on
+    whatever is behind the object, so outliers in xy and in height are dropped)."""
+    from scipy.spatial import cKDTree
+
+    z = np.load(path)
+    labels = [str(x) for x in z["labels"]]
+    out = []
+    colors = np.asarray(mesh.visual.vertex_colors)[:, :3] if hasattr(mesh.visual, "vertex_colors") else None
+    tree = cKDTree(mesh.vertices)
+    V = np.asarray(mesh.vertices)
+    above = V[:, 2] > surface_height + 0.005
+    for k, label in enumerate(labels):
+        p = z[f"points_{k}"].astype(np.float64)
+        c = np.median(p[:, :2], axis=0)
+        r = np.linalg.norm(p[:, :2] - c, axis=1)
+        core = p[r <= np.percentile(r, 85)]
+        R = float(np.percentile(r, 85))
+        # The instance says where the object is; geometry says what it is. Take the spatially connected
+        # surface near the core that the instance's votes support (mask bleed onto a laptop screen
+        # behind a can is a separate component and is dropped).
+        if label in ROUND:
+            fit = _fit_upright_cylinder(V[above], core, surface_height, ROUND[label], label)
+            if fit is not None:
+                pts, idx, shape = fit
+                cols = colors[np.flatnonzero(above)[idx]] if colors is not None else np.full((len(pts), 3), 128, np.uint8)
+                cl = Cluster(pts, cols, min_area_rect(pts[:, :2]), float(surface_height), float(pts[:, 2].max()))
+                cl.shape = shape
+                out.append((label, float(z["scores"][k]), cl))
+                continue
+        cand_idx = np.flatnonzero(above & (np.linalg.norm(V[:, :2] - c, axis=1) < R + 0.02))
+        if len(cand_idx) < 30:
+            continue
+        cand = V[cand_idx]
+        comps = _components(cand, 0.008, dilate=1, min_points=20)
+        if not comps:
+            continue
+        d, _ = cKDTree(core).query(cand, distance_upper_bound=0.006)
+        support = np.isfinite(d)
+        best = max(comps, key=lambda ix: support[ix].sum())
+        if support[best].sum() < 15:
+            continue
+        pts = cand[best]
+        top = float(np.percentile(pts[:, 2], 99))
+        cols = colors[cand_idx[best]] if colors is not None else np.full((len(pts), 3), 128, np.uint8)
+        cl = Cluster(pts, cols, min_area_rect(pts[:, :2]), float(surface_height), top)
+        out.append((label, float(z["scores"][k]), cl))
+    return out
 
 
 def _merge_close(points: np.ndarray, label: np.ndarray, n: int, dist: float) -> np.ndarray:

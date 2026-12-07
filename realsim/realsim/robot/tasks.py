@@ -101,21 +101,66 @@ def _add_observer(world, run: Run, spec: SceneSpec, placement: Placement, resolu
             best, best_score = i, score
     if best is None:
         return None
-    pos, quat = cam_pose_cv_to_mujoco(recon.cam_to_world[best])
-    w = resolution[0]
-    h = int(round(w * H / W / 16) * 16)          # video encoders pad to multiples of 16
+    T = recon.cam_to_world[best].copy()
+    # The filmed poses rarely frame a robot that stands where nobody stood with the phone. Search a ring
+    # of viewpoints around the robot and its targets for one with clear lines of sight (ray-cast in the
+    # compiled scene) that is close in direction to where the video was filmed from, where the
+    # reconstruction is most complete.
+    import mujoco
+
+    C = np.mean(points, 0)
+    C[2] = placement.pedestal_height + 0.25
+    model = world.compile()
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    robot_bodies = {i for i in range(model.nbody) if model.body(i).name.startswith("robot/")}
+    look_pts = points
+    cams = recon.cam_to_world[:, :3, 3]
+    cam_dirs = (cams[:, :2] - C[:2]) / np.linalg.norm(cams[:, :2] - C[:2], axis=1, keepdims=True)
+    best_view, best_s = None, -np.inf
+    for az in np.radians(np.arange(0, 360, 15)):
+        for radius, elev in ((1.5, 0.75), (1.9, 0.95), (2.3, 1.1)):
+            dxy = np.array([np.cos(az), np.sin(az)])
+            p = np.array([C[0] + radius * dxy[0], C[1] + radius * dxy[1], C[2] + elev])
+            clear = 0
+            for q in look_pts:
+                vec = q - p
+                geomid = np.zeros(1, np.int32)
+                dist = mujoco.mj_ray(model, data, p, vec / np.linalg.norm(vec), None, 1, -1, geomid)
+                hit_robot = geomid[0] >= 0 and model.geom_bodyid[geomid[0]] in robot_bodies
+                if dist < 0 or dist > np.linalg.norm(vec) - 0.12 or hit_robot:
+                    clear += 1
+            # the camera itself must be in free space
+            inside = mujoco.mj_ray(model, data, p, np.array([0.0, 0.0, -1.0]), None, 1, -1, np.zeros(1, np.int32))
+            near_filmed = float(np.max(cam_dirs @ dxy))
+            s_ = 3.0 * clear / len(look_pts) + near_filmed - 0.2 * radius + (0 if inside > 0.3 else -5)
+            if s_ > best_s:
+                best_s, best_view = s_, p
+    if best_view is not None:
+        p = best_view
+        z = (C - p) / np.linalg.norm(C - p)
+        x = np.cross(z, [0.0, 0.0, 1.0])
+        x /= np.linalg.norm(x)
+        y = np.cross(z, x)
+        T[:3, :3] = np.stack([x, y, z], 1)
+        T[:3, 3] = p
+    pos, quat = cam_pose_cv_to_mujoco(T)
+    # A free viewpoint: landscape, 16:9, a natural 50-degree field of view.
+    w = int(round(resolution[0] * 4 / 3 / 16) * 16)
+    h = int(round(w * 9 / 16 / 16) * 16)
     world.worldbody.add_camera(name="observer", pos=list(pos), quat=list(quat),
-                               fovy=fovy_from_intrinsics(recon.K[best], H), resolution=[w, h])
+                               fovy=50.0, resolution=[w, h])
     return best
 
 
 class Rollout:
     def __init__(self, run: Run, spec: SceneSpec, cameras=("head", "wrist", "observer"), fps: int = 30,
-                 resolution=(640, 480), splat: bool = False, robot: RobotDef | str | None = None):
+                 resolution=(640, 480), splat: bool = False, robot: RobotDef | str | None = None,
+                 prefer: list[str] | None = None):
         self.run, self.spec = run, spec
         self.robot = robot if isinstance(robot, RobotDef) else get_robot(robot)
         world, self.placement = compose(run.scene / "scene.xml", spec, self.robot, wrist_res=resolution,
-                                        head_res=resolution)
+                                        head_res=resolution, prefer=prefer)
         self.observer_frame = None
         if "observer" in cameras:
             self.observer_frame = _add_observer(world, run, spec, self.placement, resolution)
@@ -192,10 +237,11 @@ class Rollout:
         sweep = np.arctan2(target_xy[1] - self.placement.pos[1], target_xy[0] - self.placement.pos[0]) - base_to_obj
         rot_place = top_down(grip_yaw + sweep)
         mid_xy = (np.array(p0[:2]) + target_xy) / 2
-        phase("carry", lambda: (ctl.move_to(Pose(np.array([mid_xy[0], mid_xy[1], top_z + 0.18]),
-                                                 top_down(grip_yaw + sweep / 2)), 1.2),
-                                ctl.move_to(Pose(np.array([target_xy[0], target_xy[1], top_z + 0.15]), rot_place),
-                                            1.2))[1])
+        # Slow and low: a lagging arm swings the payload, and a grasp slips under that inertia.
+        phase("carry", lambda: (ctl.move_to(Pose(np.array([mid_xy[0], mid_xy[1], top_z + 0.12]),
+                                                 top_down(grip_yaw + sweep / 2)), 2.0),
+                                ctl.move_to(Pose(np.array([target_xy[0], target_xy[1], top_z + 0.10]), rot_place),
+                                            2.0))[1])
         carried = self._object_state(task.object)[0]
         place_z = support_top + (grasp_z - support_top) + 0.008
         phase("lower", lambda: ctl.move_to(Pose(np.array([target_xy[0], target_xy[1], place_z]), rot_place), 1.2))
@@ -237,7 +283,8 @@ class Rollout:
 def run_tasks(run: Run, tasks: list[Task] | None = None, resolution=(640, 480), fps: int = 30,
               splat: bool = False, robot: str | None = None) -> list[dict]:
     spec = SceneSpec.load(run.scene_json)
-    rollout = Rollout(run, spec, resolution=resolution, fps=fps, splat=splat, robot=robot)
+    rollout = Rollout(run, spec, resolution=resolution, fps=fps, splat=splat, robot=robot,
+                      prefer=[t.object for t in tasks] if tasks else None)
     tasks = tasks or auto_tasks(spec, rollout.placement, rollout.robot)
     if not tasks:
         raise RuntimeError("no feasible tasks: no graspable object within reach (check labels/graspable)")

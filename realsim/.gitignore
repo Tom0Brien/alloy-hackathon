@@ -7,3 +7,5 @@ third_party/
 *.egg-info/
 .pytest_cache/
 MUJOCO_LOG.TXT
+*.log
+yolov8*.pt

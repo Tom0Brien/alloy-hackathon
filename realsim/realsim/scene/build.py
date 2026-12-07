@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+
 import numpy as np
 import trimesh
 
@@ -51,6 +53,35 @@ def _snap_to_plane(mesh: trimesh.Trimesh, z: float, tol: float, rect: dict | Non
     return out
 
 
+def load_pages(run: Run) -> list[dict] | None:
+    """Photogrammetry texture pages (recon/textured/), or None for the mesh-baking backends."""
+    meta = run.recon / "textured" / "pages.json"
+    if not meta.exists():
+        return None
+    pages = []
+    for p in read_json(meta)["pages"]:
+        z = np.load(run.recon / "textured" / p["mesh"])
+        v, f = z["vertices"].astype(np.float64), z["faces"]
+        pages.append({"v": v, "f": f, "cuv": z["corner_uv"], "texture": p["texture"], "centers": v[f].mean(1)})
+    return pages
+
+
+def _write_piece(out_obj, page: dict, faces_idx: np.ndarray, world_to_local=None) -> None:
+    from realsim.scene.texture import write_obj
+
+    f = page["f"][faces_idx]
+    used, inv = np.unique(f, return_inverse=True)
+    v = page["v"][used]
+    if world_to_local is not None:
+        v = v @ world_to_local[:3, :3].T + world_to_local[:3, 3]
+    write_obj(out_obj, v, inv.reshape(-1, 3), page["cuv"][faces_idx].reshape(-1, 2), per_corner=True)
+
+
+def _object_faces(page: dict, cl, h: float, top: float) -> np.ndarray:
+    c = page["centers"]
+    return _in_rect(c[:, :2], cl.rect, 0.015) & (c[:, 2] > h + 0.003) & (c[:, 2] < top + 0.02)
+
+
 def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas: int = 2048) -> SceneSpec:
     recon = Reconstruction.load(run.recon_npz)
     al = read_json(run.recon / "alignment.json")
@@ -60,7 +91,28 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     for stale in assets.glob("*"):
         stale.unlink()
 
-    seg = segment(work, room, al["work_surface_rect"], al["work_surface_height"])
+    pages = load_pages(run)
+    if pages is not None:
+        for page in pages:
+            if page["texture"]:
+                shutil.copy(run.recon / "textured" / page["texture"], assets / page["texture"])
+    # Photogrammetry meshes are accurate enough to see cables lying on the desk; seed objects above
+    # cable height and merge less eagerly, or every cable-connected item becomes one object.
+    seg_kw = {"seed_height": 0.04, "merge_dist": 0.006} if pages is not None else {}
+    seg = segment(work, room, al["work_surface_rect"], al["work_surface_height"], **seg_kw)
+    labels = [None] * len(seg.objects)
+    if (run.recon / "instances.npz").exists():
+        from realsim.scene.segment import clusters_from_instances
+        inst = clusters_from_instances(run.recon / "instances.npz", work, seg.surface_height)
+        # Labelled instances replace geometric clusters they overlap; the remaining geometric clusters
+        # (cables, chargers, paper piles) stay as static clutter.
+        geo = []
+        for cl in seg.objects:
+            overlap = max((np.mean(_in_rect(cl.points[:, :2], ic.rect, 0.01)) for _, _, ic in inst), default=0)
+            if overlap < 0.5:
+                geo.append(cl)
+        seg.objects = [ic for _, _, ic in inst] + geo
+        labels = [lab for lab, _, _ in inst] + [None] * len(geo)
     h = seg.surface_height
     rect = seg.surface_rect
     log = {"segmentation_notes": seg.notes, "objects": []}
@@ -80,26 +132,57 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     for k, cl in enumerate(seg.objects):
         oid = f"obj_{k:02d}"
         model = om.model_object(cl, h)
+        if getattr(cl, "shape", None) and cl.shape["type"] == "cylinder":
+            # Class-conditioned fit: the collision is the fitted upright cylinder, the body sits on the desk.
+            r_, H_ = cl.shape["radius"], cl.shape["height"]
+            model.pos = np.array([cl.shape["center"][0], cl.shape["center"][1], h + H_ / 2])
+            model.yaw = 0.0
+            model.height = H_
+            model.primitive = Geom(type="cylinder", size=[r_, H_ / 2], pos=[0.0, 0.0, 0.0])
+            model.mesh_local = trimesh.creation.cylinder(radius=r_, height=H_, sections=24)
+            model.volume = float(np.pi * r_ * r_ * H_)
         size = model.mesh_local.extents
-        dynamic = max(size[:2]) < 0.45 and size[2] < 0.45
+        label = labels[k] if k < len(labels) else None
+        from realsim.scene.segment import CLASS_PRIORS
+        prior = CLASS_PRIORS.get(label)
+        if prior:
+            dynamic = prior[0] == "dynamic"
+        elif any(labels):          # semantic scene: unlabelled geometry is clutter, kept static
+            dynamic = False
+        else:                      # geometry only: small things are movable
+            dynamic = max(size[:2]) < 0.45 and size[2] < 0.45
         geoms, how = om.collision_geoms(model, assets, oid, use_coacd and dynamic)
         body = homogeneous(quat_to_mat(yaw_quat(model.yaw)), model.pos)
-        world_mesh = model.mesh_local.copy()
-        world_mesh.apply_transform(body)
-        # Colour the solid from the nearest observed points (fallback for faces no frame sees).
-        from scipy.spatial import cKDTree
-        _, nn = cKDTree(cl.points).query(world_mesh.vertices)
-        world_mesh.visual = trimesh.visual.ColorVisuals(world_mesh, vertex_colors=cl.colors[nn])
-        stats = bake(world_mesh, recon, assets / f"{oid}.obj", atlas=1024, max_faces=12_000,
-                     world_to_local=np.linalg.inv(body))
+        if pages is not None:
+            # Visual = the object's own faces of the photogrammetry mesh, with their texture.
+            vis_meshes, vis_textures = [], []
+            for pk, page in enumerate(pages):
+                sel = np.flatnonzero(_object_faces(page, cl, h, model.pos[2] + model.height / 2))
+                if len(sel) == 0 or page["texture"] is None:
+                    continue
+                _write_piece(assets / f"{oid}_p{pk}.obj", page, sel, np.linalg.inv(body))
+                vis_meshes.append(f"assets/{oid}_p{pk}.obj")
+                vis_textures.append(f"assets/{page['texture']}")
+            stats = {"seen_fraction": 0.95, "pieces": len(vis_meshes)}
+        else:
+            world_mesh = model.mesh_local.copy()
+            world_mesh.apply_transform(body)
+            # Colour the solid from the nearest observed points (fallback for faces no frame sees).
+            from scipy.spatial import cKDTree
+            _, nn = cKDTree(cl.points).query(world_mesh.vertices)
+            world_mesh.visual = trimesh.visual.ColorVisuals(world_mesh, vertex_colors=cl.colors[nn])
+            stats = bake(world_mesh, recon, assets / f"{oid}.obj", atlas=1024, max_faces=12_000,
+                         world_to_local=np.linalg.inv(body))
+            vis_meshes, vis_textures = [f"assets/{oid}.obj"], [f"assets/{stats['texture']}"]
         np.save(assets / f"{oid}_points.npy",
                 ((cl.points - model.pos) @ quat_to_mat(yaw_quat(model.yaw))).astype(np.float32))
         objects.append(ObjectSpec(
-            id=oid, label="object", role="dynamic" if dynamic else "static", pos=model.pos.tolist(),
+            id=oid, label=label or "clutter", role="dynamic" if dynamic else "static", pos=model.pos.tolist(),
             quat=yaw_quat(model.yaw).tolist(),
-            visual=Visual(meshes=[f"assets/{oid}.obj"], textures=[f"assets/{stats['texture']}"]),
-            collision=geoms, mass=om.default_mass(model.volume) if dynamic else None,
-            graspable=bool(min(size[:2]) < 0.075) if dynamic else False,
+            visual=Visual(meshes=vis_meshes, textures=vis_textures),
+            collision=geoms, mass=(prior[2] if prior else om.default_mass(model.volume)) if dynamic else None,
+            graspable=(bool(prior[1] and min(size[:2]) < 0.11) if prior else bool(min(size[:2]) < 0.075))
+            if dynamic else False,
             observed_points=f"assets/{oid}_points.npy", supported_by="table",
             confidence=float(np.clip(stats["seen_fraction"], 0, 1)),
             notes=f"{how}; extents {np.round(size, 3).tolist()} m; texture seen {stats['seen_fraction']:.0%}"))
@@ -136,7 +219,39 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     patches = [_patch_grid(rect, h - 0.002, table_color, cell=0.02)]
     work_bg = trimesh.util.concatenate([work_cut] + patches)
     bg_meshes, bg_textures = [], []
-    for stem, mesh, faces in (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000)):
+    bake_sets = (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000))
+    if pages is not None:
+        # Photogrammetry: the textured MVS mesh is the background as-is (minus the objects, which carry
+        # their own pieces); only the patch under the desk is baked.
+        from realsim.scene.backdrop import build_backdrop
+
+        H_ = recon.images.shape[1]
+        fallback = {"ceiling": recon.images[:, : H_ // 8].reshape(-1, 3).mean(0).astype(int).tolist()}
+        bd_meshes, bd_textures, bd_info = build_backdrop(recon, np.asarray(room.vertices), rect, assets,
+                                                         fallback=fallback)
+        log["backdrop"] = bd_info
+        # Keep the MVS mesh for what it is good at (the desk, things on and around it); the proxy room
+        # replaces the noisy floor and wall fragments.
+        cR = np.array([[np.cos(bd_info["yaw"]), -np.sin(bd_info["yaw"])], [np.sin(bd_info["yaw"]), np.cos(bd_info["yaw"])]])
+        b = bd_info["bounds"]
+        for pk, page in enumerate(pages):
+            c = page["centers"]
+            loc = (c[:, :2] - np.asarray(bd_info["centre"])) @ cR
+            inside = ((loc[:, 0] > b["xmin"] + 0.25) & (loc[:, 0] < b["xmax"] - 0.25)
+                      & (loc[:, 1] > b["ymin"] + 0.25) & (loc[:, 1] < b["ymax"] - 0.25))
+            near_desk = _in_rect(c[:, :2], rect, 0.35)
+            keep = inside & (near_desk | ((c[:, 2] > 0.12) & (np.linalg.norm(loc, axis=1) < 3.0)))
+            for cl, o in zip(seg.objects, objects[1:1 + len(seg.objects)]):
+                keep &= ~_object_faces(page, cl, h, o.pos[2] + o.half_extents()[2])
+            if page["texture"] is None or not keep.any():
+                continue
+            _write_piece(assets / f"room_p{pk}.obj", page, np.flatnonzero(keep))
+            bg_meshes.append(f"assets/room_p{pk}.obj")
+            bg_textures.append(f"assets/{page['texture']}")
+        bg_meshes += bd_meshes
+        bg_textures += bd_textures
+        bake_sets = (("desk_patch", trimesh.util.concatenate(patches), 20_000),)
+    for stem, mesh, faces in bake_sets:
         if len(mesh.faces) == 0:
             continue
         stats = bake(mesh, recon, assets / f"{stem}.obj", atlas=atlas, max_faces=faces)

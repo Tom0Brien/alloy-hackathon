@@ -89,5 +89,22 @@ def autofix(run: Run, rounds: int = 3) -> list[str]:
             break
         spec.save(run.scene_json, note="autofix: " + "; ".join(round_changes))
         changes += round_changes
+    # Last resort: an object that still does not come to rest (interpenetrating reconstruction pieces
+    # launch each other) is frozen as static scenery, so the robot's scene starts calm. Logged so the
+    # agent can revisit it with a better collider.
+    spec = SceneSpec.load(run.scene_json)
+    write_outputs(spec, run)
+    report = physics_check(run.scene / "scene.xml", spec)
+    frozen = []
+    for o in spec.dynamic():
+        st = report["objects"].get(o.id)
+        if st and (st["slide_m"] > 0.02 or st["rotation_deg"] > 10 or abs(st["drop_m"]) > 0.03):
+            o.role = "static"
+            o.source = "autofix"
+            frozen.append(f"{o.id}: frozen as static (still moving after fixes: slide {st['slide_m']} m, "
+                          f"rot {st['rotation_deg']} deg)")
+    if frozen:
+        spec.save(run.scene_json, note="autofix: " + "; ".join(frozen))
+        changes += frozen
     write_outputs(SceneSpec.load(run.scene_json), run)
     return changes

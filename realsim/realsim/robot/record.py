@@ -39,6 +39,7 @@ class Recorder:
         self.shading_pass = shading_pass
         self.splat = splat
         self.object_bodies = object_bodies or {}
+        self.qpos: list[np.ndarray] = []           # full state per captured frame, for replay renders
         # body id -> semantic class (robot / each object / background)
         self.body_class = np.zeros(model.nbody, np.uint8)
         robot_root = [i for i in range(model.nbody) if model.body(i).name.startswith("robot/") or
@@ -68,6 +69,7 @@ class Recorder:
         if self.data.time + 1e-9 < self.next_t:
             return
         self.next_t += self.period
+        self.qpos.append(self.data.qpos.copy())
         for cam, r in self.renderers.items():
             cid = self.model.camera(cam).id
             r.update_scene(self.data, camera=cid, scene_option=self.option)
@@ -120,5 +122,6 @@ class Recorder:
             np.savez_compressed(self.out_dir / f"{short}.npz", depth=np.stack(b["depth"]), seg=np.stack(b["seg"]),
                                 cam_to_world=np.stack(b["cam_to_world"]), t=np.array(b["t"]), K=K, **extra)
             out[short] = {"video": f"{short}.mp4", "frames": len(b["t"]), "resolution": [w, h]}
+        np.save(self.out_dir / "qpos.npy", np.stack(self.qpos).astype(np.float32))
         write_json(self.out_dir / "cameras.json", {"cameras": out, "classes": self.legend, "fps": self.fps})
         return out

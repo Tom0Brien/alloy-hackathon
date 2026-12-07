@@ -56,18 +56,29 @@ def build_mjcf(spec: SceneSpec, scene_dir: Path, extra_assets: str = "", extra_w
         if path not in mesh_names:
             name = f"{prefix}_{len(mesh_names)}"
             mesh_names[path] = name
-            assets.append(f'<mesh name="{name}" file={quoteattr(path)}/>')
+            # inertia="shell": visual meshes from photogrammetry are open surfaces, not solids.
+            assets.append(f'<mesh name="{name}" file={quoteattr(path)} inertia="shell"/>')
         return mesh_names[path]
+
+    materials: dict[tuple, str] = {}
+
+    def material(tex: str, emission: float) -> str:
+        """One texture + material per (file, emission): photogrammetry atlases are shared by many geoms."""
+        key = (tex, emission)
+        if key not in materials:
+            k = len(materials)
+            assets.append(f'<texture name="tex{k}" type="2d" file={quoteattr(tex)}/>')
+            assets.append(f'<material name="mat{k}" texture="tex{k}" emission="{emission}" specular="0.05" '
+                          f'shininess="0.1"/>')
+            materials[key] = f"mat{k}"
+        return materials[key]
 
     def visual_geoms(obj: ObjectSpec) -> list[str]:
         out = []
         for k, (mesh, tex) in enumerate(zip(obj.visual.meshes, obj.visual.textures)):
             mname = mesh_asset(mesh, f"{obj.id}_vis")
-            tname, matname = f"{obj.id}_tex{k}", f"{obj.id}_mat{k}"
             emission = spec.baked_emission if obj.visual.baked_lighting else 0.0
-            assets.append(f'<texture name="{tname}" type="2d" file={quoteattr(tex)}/>')
-            assets.append(f'<material name="{matname}" texture="{tname}" emission="{emission}" '
-                          f'specular="0.05" shininess="0.1"/>')
+            matname = material(tex, emission)
             out.append(f'<geom name="{obj.id}_visual{k}" type="mesh" mesh="{mname}" material="{matname}" '
                        f'contype="0" conaffinity="0" group="{VISUAL_GROUP}" mass="0"/>')
         if obj.visual.proxy:

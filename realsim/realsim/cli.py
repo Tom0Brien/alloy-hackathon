@@ -42,7 +42,8 @@ def synth(out: Path, frames: int = 180, width: int = 640, height: int = 480, see
 
 
 @app.command()
-def frames(video: Path, run: Path = typer.Option(...), max_frames: int = 48, max_side: int = 1024):
+def frames(video: Path, run: Path = typer.Option(...), max_frames: int = 48, max_side: int = 1024,
+           min_change: float = 2.0):
     """Select sharp, well-spread keyframes from the video."""
     from realsim.ingest.frames import select_keyframes
 
@@ -50,12 +51,12 @@ def frames(video: Path, run: Path = typer.Option(...), max_frames: int = 48, max
     target = r.input / video.name
     if video.resolve() != target.resolve():
         target.write_bytes(video.read_bytes())
-    paths = select_keyframes(target, r, max_frames=max_frames, max_side=max_side)
+    paths = select_keyframes(target, r, max_frames=max_frames, max_side=max_side, min_change=min_change)
     typer.echo(f"{len(paths)} keyframes -> {r.frames}")
 
 
 @app.command()
-def reconstruct(run: Path = typer.Option(...), backend: str = "mapanything", table_height: float = None,
+def reconstruct(run: Path = typer.Option(...), backend: str = "photogrammetry", table_height: float = None,
                 scale: float = None, capture_dir: Path = None, checkpoint: str = None):
     """Feed-forward reconstruction, gravity/metric alignment, point cloud and TSDF meshes."""
     from realsim.recon.fuse import reconstruct as rec
@@ -69,8 +70,9 @@ def reconstruct(run: Path = typer.Option(...), backend: str = "mapanything", tab
         kw["checkpoint"] = checkpoint
     r = _run(run)
     rec(r, backend=backend, table_height=table_height, scale=scale, **kw)
-    _print({"alignment": json.loads((r.recon / "alignment.json").read_text()),
-            "fusion": json.loads((r.recon / "fusion.json").read_text())})
+    stats = next((json.loads((r.recon / f).read_text()) for f in ("photogrammetry.json", "fusion.json")
+                  if (r.recon / f).exists()), {})
+    _print({"alignment": json.loads((r.recon / "alignment.json").read_text()), "reconstruction": stats})
 
 
 @app.command()
@@ -159,12 +161,15 @@ def enhance(run: Path = typer.Option(...), task: str = "all", backend: str = "ge
 
 
 @app.command(name="all")
-def run_all(video: Path, run: Path = typer.Option(...), backend: str = "mapanything", table_height: float = None,
+def run_all(video: Path, run: Path = typer.Option(...), backend: str = "photogrammetry", table_height: float = None,
             use_agent: bool = typer.Option(True, "--agent/--no-agent"), enhance_backend: str = "gemini",
             res: str = "640x480", fps: int = 30, capture_dir: Path = None, robot: str = "google_robot",
             scale: float = None):
     """Video -> scene -> (agent) -> robot tasks -> enhanced onboard video."""
-    frames(video, run=run)
+    if backend == "photogrammetry":          # MVS wants many full-resolution views
+        frames(video, run=run, max_frames=120, max_side=1920, min_change=1.0)
+    else:
+        frames(video, run=run, max_frames=48, max_side=1024, min_change=2.0)
     reconstruct(run=run, backend=backend, table_height=table_height, scale=scale, capture_dir=capture_dir,
                 checkpoint=None)
     build(run=run, coacd=True, atlas=2048)

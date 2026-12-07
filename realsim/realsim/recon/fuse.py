@@ -13,6 +13,10 @@ from realsim.recon.tsdf import TSDFVolume
 
 def reconstruct(run: Run, backend: str = "mapanything", table_height: float | None = None,
                 scale: float | None = None, **backend_kwargs) -> Reconstruction:
+    if backend == "photogrammetry":
+        from realsim.recon.photogrammetry import reconstruct_photogrammetry
+        reconstruct_photogrammetry(run, table_height=table_height, scale=scale, **backend_kwargs)
+        return Reconstruction.load(run.recon_npz)
     frames = sorted(run.frames.glob("*.jpg"))
     if not frames:
         raise FileNotFoundError(f"no keyframes in {run.frames}; run `realsim frames` first")
