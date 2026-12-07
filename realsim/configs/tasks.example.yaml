@@ -1,0 +1,13 @@
+# Robot tasks for `realsim tasks --tasks configs/tasks.example.yaml`.
+# Object ids come from scene/scene.json (after the agent has labelled them, `realsim validate`
+# prints ids and labels). Positions are world metres (floor z = 0, work surface centred on 0,0).
+tasks:
+  - name: can_to_left
+    object: obj_02
+    place_xy: [-0.30, -0.20]
+    instruction: put the soda can on the left side of the table
+  - name: can_next_to_mug
+    object: obj_02
+    place_near: obj_04
+    offset: [0.0, 0.14]
+    instruction: put the can next to the mug

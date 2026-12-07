@@ -1,0 +1,86 @@
+"""Stage 4 runner: robot camera recording + reference video -> photoreal camera feed.
+
+Per frame: retrieve the reference keyframes that best see what the robot camera sees, reproject their
+real pixels into the robot view with the simulator's depth, re-apply the robot's shadow, and fill
+whatever no reference saw with the simulator render. Then an image model (on keyframes, propagated by
+optical flow) or a video model (Cosmos, whole clip) removes the remaining seams and synthetic look.
+Outputs: <camera>.mp4 (final), <camera>_composite.mp4 (real pixels, no model) and a side-by-side
+<camera>_compare.mp4 (sim | composite | enhanced) for review.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import imageio.v2 as imageio
+import numpy as np
+
+from realsim.enhance.backends.base import get_backend
+from realsim.enhance.reproject import composite_frame, reproject, retrieve
+from realsim.enhance.temporal import propagate
+from realsim.project import Run, read_json, write_json
+from realsim.recon.base import Reconstruction
+
+
+def _write(path: Path, frames, fps):
+    with imageio.get_writer(path, fps=fps, quality=8, macro_block_size=8) as w:
+        for f in frames:
+            w.append_data(f)
+
+
+def enhance_camera(run: Run, task: str, camera: str, backend: str = "classical", keyframe_every: int = 8,
+                   n_refs: int = 3, model: str | None = None, max_frames: int | None = None) -> dict:
+    tdir = run.task(task)
+    meta = read_json(tdir / "cameras.json")
+    fps = meta["fps"]
+    rec = np.load(tdir / f"{camera}.npz")
+    sim = [np.asarray(f) for f in imageio.get_reader(tdir / f"{camera}.mp4")]
+    n = min(len(sim), len(rec["t"]), max_frames or 10 ** 9)
+    recon = Reconstruction.load(run.recon_npz)
+    K = rec["K"]
+    shade = rec["shade"] if "shade" in rec.files else None
+
+    composites, ref_ids, coverage = [], [], []
+    for t in range(n):
+        depth = rec["depth"][t].astype(np.float32)
+        static = (rec["seg"][t] == 0) & np.isfinite(depth) & (depth < 30)
+        refs = retrieve(recon, rec["cam_to_world"][t], K, depth, static, k=n_refs, seed=t)
+        ids = [j for j, _ in refs]
+        real, weight = reproject(recon, ids, rec["cam_to_world"][t], K, depth, static)
+        composites.append(composite_frame(sim[t], real, weight, None if shade is None else shade[t]))
+        ref_ids.append(ids)
+        coverage.append(float((weight > 0).sum() / max(static.sum(), 1)))
+
+    out_dir = run.enhanced(task)
+    _write(out_dir / f"{camera}_composite.mp4", composites, fps)
+    engine = get_backend(backend, **({"model": model} if model and backend in ("gemini", "openai") else {}))
+    if engine.temporal:
+        refs = [recon.images[ref_ids[0][0]]] if ref_ids[0] else [recon.images[0]]
+        final = engine.enhance_clip(out_dir / f"{camera}_cosmos", composites, rec["depth"][:n], rec["seg"][:n],
+                                    refs, fps)
+    else:
+        keys = list(range(0, n, keyframe_every)) + ([n - 1] if (n - 1) % keyframe_every else [])
+        enhanced = {}
+        for k in keys:
+            refs = [_fit(recon.images[j], composites[k].shape) for j in ref_ids[k][:2]]
+            enhanced[k] = engine.enhance(composites[k], refs)
+        final = propagate(composites, enhanced) if keyframe_every > 1 else [enhanced[k] for k in range(n)]
+    _write(out_dir / f"{camera}.mp4", final, fps)
+    side = [np.hstack([s, c, f]) for s, c, f in zip(sim[:n], composites, final)]
+    _write(out_dir / f"{camera}_compare.mp4", side, fps)
+    stats = {"camera": camera, "frames": n, "backend": backend, "keyframe_every": keyframe_every,
+             "mean_real_pixel_coverage": round(float(np.mean(coverage)), 3),
+             "references_used": sorted({j for ids in ref_ids for j in ids})}
+    write_json(out_dir / f"{camera}.json", stats)
+    return stats
+
+
+def enhance_task(run: Run, task: str, backend: str = "classical", **kw) -> list[dict]:
+    meta = read_json(run.task(task) / "cameras.json")
+    return [enhance_camera(run, task, cam, backend, **kw) for cam in meta["cameras"]]
+
+
+def _fit(img: np.ndarray, shape) -> np.ndarray:
+    h, w = shape[:2]
+    return cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)

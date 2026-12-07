@@ -1,0 +1,150 @@
+"""Stage 2 runner: aligned reconstruction -> SceneSpec + textured assets + URDF + MJCF."""
+
+from __future__ import annotations
+
+import numpy as np
+import trimesh
+
+from realsim.geometry import homogeneous, yaw_quat, quat_to_mat
+from realsim.project import Run, read_json, write_json
+from realsim.recon.base import Reconstruction
+from realsim.scene import objects as om
+from realsim.scene.mjcf import write_mjcf
+from realsim.scene.segment import _in_rect, segment
+from realsim.scene.spec import Geom, Light, ObjectSpec, SceneSpec, Visual
+from realsim.scene.texture import bake
+from realsim.scene.urdf import write_urdf
+
+
+def _rect_box(rect: dict, z0: float, z1: float) -> Geom:
+    return Geom(type="box", size=[rect["size"][0] / 2, rect["size"][1] / 2, (z1 - z0) / 2],
+                pos=[rect["center"][0], rect["center"][1], (z0 + z1) / 2], quat=yaw_quat(rect["yaw"]).tolist())
+
+
+def _patch_grid(rect: dict, z: float, color, cell: float = 0.01) -> trimesh.Trimesh:
+    nx = max(2, int(np.ceil(rect["size"][0] / cell)) + 1)
+    ny = max(2, int(np.ceil(rect["size"][1] / cell)) + 1)
+    gx, gy = np.meshgrid(np.linspace(-rect["size"][0] / 2, rect["size"][0] / 2, nx),
+                         np.linspace(-rect["size"][1] / 2, rect["size"][1] / 2, ny), indexing="ij")
+    c, s = np.cos(rect["yaw"]), np.sin(rect["yaw"])
+    x = rect["center"][0] + c * gx - s * gy
+    y = rect["center"][1] + s * gx + c * gy
+    verts = np.stack([x.ravel(), y.ravel(), np.full(x.size, z)], 1)
+    idx = np.arange(nx * ny).reshape(nx, ny)
+    a, b, cc, d = idx[:-1, :-1].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel(), idx[:-1, 1:].ravel()
+    faces = np.concatenate([np.stack([a, b, cc], 1), np.stack([a, cc, d], 1)])
+    return trimesh.Trimesh(verts, faces, vertex_colors=np.tile(np.append(color, 255), (len(verts), 1)),
+                           process=False)
+
+
+def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas: int = 2048) -> SceneSpec:
+    recon = Reconstruction.load(run.recon_npz)
+    al = read_json(run.recon / "alignment.json")
+    room = trimesh.load(run.recon / "mesh_room.ply", process=False)
+    work = trimesh.load(run.recon / "mesh_work.ply", process=False)
+    assets = run.dir("scene", "assets")
+    for stale in assets.glob("*"):
+        stale.unlink()
+
+    seg = segment(work, room, al["work_surface_rect"], al["work_surface_height"])
+    h = seg.surface_height
+    rect = seg.surface_rect
+    log = {"segmentation_notes": seg.notes, "objects": []}
+
+    # Support surface: top slab plus legs (or a solid block if none were seen).
+    support_geoms = [_rect_box(rect, max(h - seg.surface_thickness, h * 0.5), h)]
+    for leg in seg.legs:
+        support_geoms.append(_rect_box(leg, 0.0, h - seg.surface_thickness))
+    if not seg.legs and h - seg.surface_thickness > 0.05:
+        inset = dict(rect, size=[max(0.05, rect["size"][0] - 0.1), max(0.05, rect["size"][1] - 0.1)])
+        support_geoms.append(_rect_box(inset, 0.0, h - seg.surface_thickness))
+    support = ObjectSpec(id="table", label="table", role="support", collision=support_geoms,
+                         friction=[0.8, 0.005, 0.0001],
+                         notes=f"top at {h:.3f} m, {len(seg.legs)} legs detected")
+
+    objects: list[ObjectSpec] = [support]
+    for k, cl in enumerate(seg.objects):
+        oid = f"obj_{k:02d}"
+        model = om.model_object(cl, h)
+        size = model.mesh_local.extents
+        dynamic = max(size[:2]) < 0.45 and size[2] < 0.45
+        geoms, how = om.collision_geoms(model, assets, oid, use_coacd and dynamic)
+        body = homogeneous(quat_to_mat(yaw_quat(model.yaw)), model.pos)
+        world_mesh = model.mesh_local.copy()
+        world_mesh.apply_transform(body)
+        # Colour the solid from the nearest observed points (fallback for faces no frame sees).
+        from scipy.spatial import cKDTree
+        _, nn = cKDTree(cl.points).query(world_mesh.vertices)
+        world_mesh.visual = trimesh.visual.ColorVisuals(world_mesh, vertex_colors=cl.colors[nn])
+        stats = bake(world_mesh, recon, assets / f"{oid}.obj", atlas=1024, max_faces=12_000,
+                     world_to_local=np.linalg.inv(body))
+        np.save(assets / f"{oid}_points.npy",
+                ((cl.points - model.pos) @ quat_to_mat(yaw_quat(model.yaw))).astype(np.float32))
+        objects.append(ObjectSpec(
+            id=oid, label="object", role="dynamic" if dynamic else "static", pos=model.pos.tolist(),
+            quat=yaw_quat(model.yaw).tolist(),
+            visual=Visual(meshes=[f"assets/{oid}.obj"], textures=[f"assets/{stats['texture']}"]),
+            collision=geoms, mass=om.default_mass(model.volume) if dynamic else None,
+            graspable=bool(min(size[:2]) < 0.075) if dynamic else False,
+            observed_points=f"assets/{oid}_points.npy", supported_by="table",
+            confidence=float(np.clip(stats["seen_fraction"], 0, 1)),
+            notes=f"{how}; extents {np.round(size, 3).tolist()} m; texture seen {stats['seen_fraction']:.0%}"))
+        log["objects"].append({"id": oid, "collision": how, **stats})
+
+    for k, cl in enumerate(seg.obstacles):
+        z0, z1 = 0.0, cl.z_max
+        objects.append(ObjectSpec(id=f"static_{k:02d}", label="obstacle", role="static",
+                                  collision=[_rect_box(cl.rect, z0, z1)],
+                                  notes="room geometry from the coarse reconstruction (box proxy)"))
+
+    # Background visuals: room mesh outside the work volume, fine mesh of the work surface with the
+    # objects cut out, and a patch under each object so moving it does not reveal a hole.
+    margin = 0.1
+    fine_lo = np.array([-rect["size"][0] / 2 - margin, -rect["size"][1] / 2 - margin, h - 0.05])
+    fine_hi = np.array([rect["size"][0] / 2 + margin, rect["size"][1] / 2 + margin, h + 0.55])
+    c = room.triangles_center
+    in_fine = np.all((c >= fine_lo) & (c <= fine_hi), axis=1)
+    room_cut = room.submesh([np.flatnonzero(~in_fine)], append=True)
+    wc = work.triangles_center
+    keep = np.ones(len(work.faces), bool)
+    for cl in seg.objects:
+        keep &= ~(_in_rect(wc[:, :2], cl.rect, 0.012) & (wc[:, 2] > h + 0.003))
+    keep &= np.all((wc >= fine_lo) & (wc <= fine_hi), axis=1)
+    work_cut = work.submesh([np.flatnonzero(keep)], append=True)
+    top_cols = np.asarray(work.visual.vertex_colors)[:, :3]
+    on_top = np.abs(work.vertices[:, 2] - h) < 0.004
+    table_color = np.median(top_cols[on_top], axis=0) if on_top.any() else np.array([128, 128, 128])
+    patches = [_patch_grid(dict(cl.rect, size=[cl.rect["size"][0] + 0.03, cl.rect["size"][1] + 0.03]),
+                           h - 0.0015, table_color) for cl in seg.objects]
+    work_bg = trimesh.util.concatenate([work_cut] + patches)
+    bg_meshes, bg_textures = [], []
+    for stem, mesh, faces in (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000)):
+        if len(mesh.faces) == 0:
+            continue
+        stats = bake(mesh, recon, assets / f"{stem}.obj", atlas=atlas, max_faces=faces)
+        bg_meshes.append(f"assets/{stem}.obj")
+        bg_textures.append(f"assets/{stats['texture']}")
+        log[stem] = stats
+    background = ObjectSpec(id="room", label="room", role="static",
+                            visual=Visual(meshes=bg_meshes, textures=bg_textures),
+                            collision=[Geom(type="plane", size=[5.0, 5.0])],
+                            notes="photo-textured static room; floor plane at z=0")
+
+    lights = [Light(pos=[0.6, -0.8, h + 1.8], dir=list(-np.array([0.6, -0.8, 1.8]) / np.linalg.norm([0.6, -0.8, 1.8])),
+                    diffuse=[0.35, 0.35, 0.35], castshadow=True),
+              Light(pos=[-1.0, 1.0, h + 1.6], dir=[0.45, -0.45, -0.77], diffuse=[0.12, 0.12, 0.12], castshadow=False)]
+    # Backdrop for whatever the reconstruction does not cover: the video's upper / lower average colour.
+    H = recon.images.shape[1]
+    sky_top = (recon.images[:, : H // 3].reshape(-1, 3).mean(0) / 255).round(3).tolist()
+    sky_bottom = (recon.images[:, 2 * H // 3:].reshape(-1, 3).mean(0) / 255).round(3).tolist()
+    spec = SceneSpec(name=name or run.root.name, background=background, objects=objects, lights=lights,
+                     sky_top=sky_top, sky_bottom=sky_bottom)
+    spec.save(run.scene_json, note="built from reconstruction")
+    write_json(run.scene / "build_log.json", log)
+    write_outputs(spec, run)
+    return spec
+
+
+def write_outputs(spec: SceneSpec, run: Run) -> None:
+    write_mjcf(spec, run.scene)
+    write_urdf(spec, run.scene)
