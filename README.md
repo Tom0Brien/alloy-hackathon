@@ -218,6 +218,24 @@ the textures were smeared. Three changes fix this:
    beside a movable one (an open laptop next to two cans) gets a convex decomposition. With that, no
    movable object has to be frozen any more.
 
+7. **Scene clean-up and a standard simulation environment (`scene/cleanup.py`, default
+   `environment="studio"`).** The raw reconstruction is honest but messy, so the scene is rebuilt the
+   way simulation scenes are usually made:
+   - **Environment.** The filmed room (and the people in it) is replaced by MuJoCo Menagerie's
+     standard gradient sky and checker ground. The photographic room is still available with
+     `environment="photo"`.
+   - **Desk.** It becomes a flat slab on plain legs. Its texture is the desk's own wood, taken from
+     the cleanest patch of the capture and resynthesised seamlessly along the grain. The sheets of
+     paper lying on it are kept from the capture. Glare, smears, shadows and the undersides of things
+     go, and the desk under a movable object is plain wood. Flat "books" (paper) become part of the
+     desk texture instead of being objects.
+   - **Mesh pieces.** Every piece loses stretched triangles (edges over 3 cm) and crumbs (pieces under
+     3 cm² or 1.5 cm across). Desk-coloured faces at desk level are the old desk mesh, so they go;
+     a laptop's dark keyboard at the same height stays.
+   - **Room obstacles** (chairs) are dropped with the room.
+   - **Enhancement** is limited to the desk volume. Only the desk gets the video's pixels, and the sky
+     and floor are not painted with the filmed room.
+
 Measured against the video at its own camera poses (`realsim validate`):
 
 | | PSNR | SSIM |
@@ -228,7 +246,9 @@ Measured against the video at its own camera poses (`realsim validate`):
 | + true metric scale (room box refitted, desk patch lowered) | 16.6 dB | 0.59 |
 | + object parse (visual hulls) | 16.3 dB | 0.58 |
 
-PSNR/SSIM barely move with the parse. It changes small objects, and most pixels are desk and room.
+With the studio environment, the whole-frame PSNR/SSIM against the video (9.1 dB / 0.35) is no
+longer meaningful, because the room is deliberately not reproduced. Compare the desk region, or use
+`environment="photo"`. PSNR/SSIM barely move with the parse. It changes small objects, and most pixels are desk and room.
 What it fixes is the objects the robot handles and the cameras look at closely.
 
 `render/replay.py` re-renders a rollout along the phone's own smoothed camera path, next to the real

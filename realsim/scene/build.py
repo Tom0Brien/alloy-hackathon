@@ -82,7 +82,8 @@ def _object_faces(page: dict, cl, h: float, top: float) -> np.ndarray:
     return _in_rect(c[:, :2], cl.rect, 0.015) & (c[:, 2] > h + 0.003) & (c[:, 2] < top + 0.02)
 
 
-def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas: int = 2048) -> SceneSpec:
+def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas: int = 2048,
+                environment: str = "studio") -> SceneSpec:
     recon = Reconstruction.load(run.recon_npz)
     al = read_json(run.recon / "alignment.json")
     room = trimesh.load(run.recon / "mesh_room.ply", process=False)
@@ -190,6 +191,11 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
             model.volume = float(np.pi * r_ * r_ * H_)
         size = model.mesh_local.extents
         label = labels[k] if k < len(labels) else None
+        if environment == "studio" and pages is not None and label in ("book",) and model.height < 0.05:
+            # A sheet of paper or a flat notebook is part of the desk's clean texture, not an object.
+            log.setdefault("flattened", []).append(oid)
+            pairs.append((cl, h + 0.025))
+            continue
         from realsim.scene.segment import CLASS_PRIORS
         prior = CLASS_PRIORS.get(label)
         if prior:
@@ -258,8 +264,10 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
         elif pages is not None:
             # Visual = the object's own faces of the photogrammetry mesh, with their texture.
             vis_meshes, vis_textures = [], []
+            from realsim.scene.cleanup import clean_faces
+
             for pk, page in enumerate(pages):
-                sel = sels[pk]
+                sel = clean_faces(page["v"], page["f"], sels[pk])
                 if len(sel) == 0 or page["texture"] is None:
                     continue
                 _write_piece(assets / f"{oid}_p{pk}.obj", page, sel, np.linalg.inv(body))
@@ -291,7 +299,8 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
         log["objects"].append({"id": oid, "collision": how, **stats})
         pairs.append((cl, objects[-1].pos[2] + objects[-1].half_extents()[2]))
 
-    for k, cl in enumerate(seg.obstacles):
+    # Room obstacles (chairs, cabinets) belong to the captured room; the studio environment has none.
+    for k, cl in enumerate(seg.obstacles if (pages is None or environment != "studio") else []):
         z0, z1 = 0.0, cl.z_max
         objects.append(ObjectSpec(id=f"static_{k:02d}", label="obstacle", role="static",
                                   collision=[_rect_box(cl.rect, z0, z1)],
@@ -325,7 +334,62 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     work_bg = trimesh.util.concatenate([work_cut] + patches)
     bg_meshes, bg_textures = [], []
     bake_sets = (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000))
-    if pages is not None:
+    if pages is not None and environment == "studio":
+        # Clean-up (scene/cleanup.py): a flat desk with a median-of-views texture and a plain frame, the
+        # things on the desk that are not objects (cables, chargers) as cleaned mesh pieces, and a
+        # standard simulation environment instead of the room.
+        from realsim.scene.cleanup import clean_desk, clean_faces
+
+        x0, x1 = -rect["size"][0] / 2 + rect["center"][0], rect["size"][0] / 2 + rect["center"][0]
+        y0, y1 = -rect["size"][1] / 2 + rect["center"][1], rect["size"][1] / 2 + rect["center"][1]
+        thick = 0.03
+        slab = ((x0, y0, h - thick), (x1, y1, h - 0.0005))
+        if seg.legs:
+            legs = []
+            for leg in seg.legs:
+                b = _rect_box(leg, 0.0, h - thick)
+                legs.append((np.subtract(b.pos, b.size), np.add(b.pos, b.size)))
+        else:
+            inset, w_ = 0.06, 0.05
+            legs = [((x - w_ / 2, y - w_ / 2, 0.0), (x + w_ / 2, y + w_ / 2, h - thick))
+                    for x in (x0 + inset, x1 - inset) for y in (y0 + inset, y1 - inset)]
+        support.collision = [_rect_box(rect, h - thick, h)] + [
+            Geom(type="box", size=((np.subtract(hi, lo)) / 2).tolist(), pos=((np.add(hi, lo)) / 2).tolist())
+            for lo, hi in legs]
+        fps = [{"center": list(o.pos[:2]), "size": (2 * o.half_extents()[:2]).tolist(),
+                "yaw": float(2 * np.arctan2(o.quat[3], o.quat[0]))} for o in objects
+               if o.role != "support" and 2 * o.half_extents()[2] > 0.025]
+        d_meshes, d_textures, d_info = clean_desk(recon, rect, h, assets, [slab] + legs, footprints=fps)
+        support.visual = Visual(meshes=d_meshes, textures=d_textures)
+        log["desk"] = d_info
+        from PIL import Image as _Image
+
+        from realsim.scene.cleanup import drop_desk_skin
+
+        n_items = 0
+        for pk, page in enumerate(pages):
+            c = page["centers"]
+            keep = _in_rect(c[:, :2], rect, -0.01) & (c[:, 2] > h + 0.0015) & (c[:, 2] < h + 0.6)
+            for cl, top in pairs:
+                keep &= ~_object_faces(page, cl, h, top)
+            sel = np.flatnonzero(keep)
+            if page["texture"] is not None:
+                # Desk-coloured faces at desk level are the old desk mesh: the clean plane replaces them.
+                band = np.flatnonzero(_in_rect(c[:, :2], rect, 0.03) & (np.abs(c[:, 2] - h) < 0.012))
+                img = np.asarray(_Image.open(assets / page["texture"]).convert("RGB"))
+                kept_band = set(drop_desk_skin(page, img, band, h).tolist())
+                low = c[sel, 2] < h + 0.012
+                sel = sel[~low | np.isin(sel, list(kept_band))]
+            sel = clean_faces(page["v"], page["f"], sel)
+            if page["texture"] is None or len(sel) == 0:
+                continue
+            _write_piece(assets / f"desk_items_p{pk}.obj", page, sel)
+            bg_meshes.append(f"assets/desk_items_p{pk}.obj")
+            bg_textures.append(f"assets/{page['texture']}")
+            n_items += len(sel)
+        log["desk_items_faces"] = n_items
+        bake_sets = ()
+    elif pages is not None:
         # Photogrammetry: the textured MVS mesh is the background as-is (minus the objects, which carry
         # their own pieces); only the patch under the desk is baked.
         from realsim.scene.backdrop import build_backdrop
@@ -375,7 +439,10 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     H = recon.images.shape[1]
     sky_top = (recon.images[:, : H // 3].reshape(-1, 3).mean(0) / 255).round(3).tolist()
     sky_bottom = (recon.images[:, 2 * H // 3:].reshape(-1, 3).mean(0) / 255).round(3).tolist()
+    if pages is not None and environment == "studio":
+        background.notes = "standard simulation environment (sky, checker ground plane at z=0) + desk items"
     spec = SceneSpec(name=name or run.root.name, background=background, objects=objects, lights=lights,
+                     environment=environment if pages is not None else "photo",
                      sky_top=sky_top, sky_bottom=sky_bottom)
     spec.save(run.scene_json, note="built from reconstruction")
     write_json(run.scene / "build_log.json", log)

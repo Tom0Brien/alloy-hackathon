@@ -91,6 +91,9 @@ class SceneSpec(BaseModel):
     sky_top: list[float] = Field(default_factory=lambda: [0.8, 0.8, 0.8])     # unreconstructed backdrop
     sky_bottom: list[float] = Field(default_factory=lambda: [0.5, 0.5, 0.5])
     baked_emission: float = 0.78       # how much baked texture shows unlit; the rest comes from lights
+    # "studio": a standard simulation environment (gradient sky, checker ground) around the captured
+    # work area; "photo": the room box textured from the video (scene/backdrop.py).
+    environment: str = "photo"
     timestep: float = 0.002
     history: list[str] = Field(default_factory=list)
 
