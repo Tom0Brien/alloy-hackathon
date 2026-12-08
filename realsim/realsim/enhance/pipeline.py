@@ -44,10 +44,30 @@ def enhance_camera(run: Run, task: str, camera: str, backend: str = "classical",
     K = rec["K"]
     shade = rec["shade"] if "shade" in rec.files else None
 
+    # In a studio scene only the captured work area has real pixels behind it; the sky and the checker
+    # floor must not be painted with the room the video happened to film.
+    region = None
+    spec_path = run.scene_json
+    if spec_path.exists():
+        spec_js = read_json(spec_path)
+        if spec_js.get("environment") == "studio":
+            sup = [o for o in spec_js["objects"] if o.get("role") == "support"]
+            if sup:
+                top = sup[0]["collision"][0]
+                region = (np.array(top["pos"][:2]), np.array(top["size"][:2]) + 0.05, top["pos"][2])
     composites, ref_ids, coverage = [], [], []
     for t in range(n):
         depth = rec["depth"][t].astype(np.float32)
         static = (rec["seg"][t] == 0) & np.isfinite(depth) & (depth < 30)
+        if region is not None:
+            hh_, ww_ = depth.shape
+            vv, uu = np.mgrid[0:hh_, 0:ww_]
+            Kt = K[t] if K.ndim == 3 else K
+            X = np.stack([(uu - Kt[0, 2]) / Kt[0, 0] * depth, (vv - Kt[1, 2]) / Kt[1, 1] * depth, depth], -1)
+            T = rec["cam_to_world"][t]
+            W_ = X @ T[:3, :3].T + T[:3, 3]
+            static &= (np.abs(W_[..., 0] - region[0][0]) < region[1][0]) & \
+                (np.abs(W_[..., 1] - region[0][1]) < region[1][1]) & (W_[..., 2] > region[2] - 0.02)
         refs = retrieve(recon, rec["cam_to_world"][t], K, depth, static, k=n_refs, seed=t)
         ids = [j for j, _ in refs]
         real, weight = reproject(recon, ids, rec["cam_to_world"][t], K, depth, static)
@@ -58,7 +78,11 @@ def enhance_camera(run: Run, task: str, camera: str, backend: str = "classical",
     out_dir = run.enhanced(task)
     _write(out_dir / f"{camera}_composite.mp4", composites, fps)
     engine = get_backend(backend, **({"model": model} if model and backend in ("gemini", "openai") else {}))
-    if engine.temporal:
+    if region is not None and backend == "classical":
+        # Studio scene: the real pixels are already in the composite; a whole-frame colour transfer
+        # towards the filmed room would only grey out the sky and the floor.
+        final = composites
+    elif engine.temporal:
         refs = [recon.images[ref_ids[0][0]]] if ref_ids[0] else [recon.images[0]]
         final = engine.enhance_clip(out_dir / f"{camera}_cosmos", composites, rec["depth"][:n], rec["seg"][:n],
                                     refs, fps)

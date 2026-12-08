@@ -122,6 +122,20 @@ def build_mjcf(spec: SceneSpec, scene_dir: Path, extra_assets: str = "", extra_w
         f'specular="0.1 0.1 0.1" castshadow="{"true" if l.castshadow else "false"}"/>'
         for k, l in enumerate(spec.lights))
     w, h = offscreen
+    if spec.environment == "studio":
+        # MuJoCo Menagerie's standard scene: gradient sky, checker ground plane with edge marks.
+        sky = ('<texture name="sky" type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" '
+               'width="512" height="3072"/>\n    <texture name="groundplane" type="2d" builtin="checker" '
+               'mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3" markrgb="0.8 0.8 0.8" width="300" '
+               'height="300"/>\n    <material name="groundplane" texture="groundplane" texuniform="true" '
+               'texrepeat="5 5" reflectance="0.2" emission="0.5"/>')
+        extra_world = ('<geom name="floor" type="plane" size="0 0 0.05" material="groundplane" contype="0" '
+                       f'conaffinity="0" group="{VISUAL_GROUP}"/>\n    ' + extra_world)
+        haze = '\n    <rgba haze="0.15 0.25 0.35 1"/>'
+    else:
+        sky = (f'<texture name="sky" type="skybox" builtin="gradient" rgb1="{_f(spec.sky_top)}" '
+               f'rgb2="{_f(spec.sky_bottom)}" width="256" height="256"/>')
+        haze = ""
     return f"""<mujoco model={quoteattr(spec.name)}>
   <compiler angle="radian" autolimits="true"/>
   <option timestep="{spec.timestep}" integrator="implicitfast" cone="elliptic" impratio="10"/>
@@ -130,10 +144,10 @@ def build_mjcf(spec: SceneSpec, scene_dir: Path, extra_assets: str = "", extra_w
     <global offwidth="{w}" offheight="{h}"/>
     <quality shadowsize="4096" offsamples="8"/>
     <headlight ambient="0.04 0.04 0.04" diffuse="0.04 0.04 0.04" specular="0 0 0"/>
-    <map znear="0.001" zfar="60"/>
+    <map znear="0.001" zfar="60"/>{haze}
   </visual>
   <asset>
-    <texture name="sky" type="skybox" builtin="gradient" rgb1="{_f(spec.sky_top)}" rgb2="{_f(spec.sky_bottom)}" width="256" height="256"/>
+    {sky}
     {chr(10).join("    " + a for a in assets).strip()}
     {extra_assets}
   </asset>
