@@ -201,6 +201,9 @@ def choose_placement(spec: SceneSpec, robot: RobotDef, prefer: list[str] | None 
         clear = all(_dist_to_footprint(o, xy) > robot.footprint for o in obstacles)
         score = len(reachable) - 0.05 * float(np.mean(dists) if dists else 0) + (0 if clear else -100)
         if prefer:
+            # Do not stand where the arm's sweep would bowl over other movable things at the edge.
+            bystanders = [o for o in spec.dynamic() if o.id not in prefer]
+            score -= 3.0 * sum(np.linalg.norm(np.array(o.pos[:2]) - shoulder) < 0.3 for o in bystanders)
             # Tasks name their objects: reach those first, and prefer them close to the shoulder.
             pd = [d for o, d in zip(graspable, dists) if o.id in prefer]
             score += 10 * sum(d < robot.reach for d in pd) - 4.0 * float(np.mean([abs(d - 0.45) for d in pd]) if pd else 0)

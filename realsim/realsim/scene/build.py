@@ -101,6 +101,11 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     seg_kw = {"seed_height": 0.04, "merge_dist": 0.006} if pages is not None else {}
     seg = segment(work, room, al["work_surface_rect"], al["work_surface_height"], **seg_kw)
     labels = [None] * len(seg.objects)
+    detections = None
+    if (run.recon / "detections_s2.pkl").exists():
+        import pickle
+
+        detections = pickle.loads((run.recon / "detections_s2.pkl").read_bytes())
     if (run.recon / "instances.npz").exists():
         from realsim.scene.segment import clusters_from_instances
         inst = clusters_from_instances(run.recon / "instances.npz", work, seg.surface_height)
@@ -129,6 +134,48 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
                          notes=f"top at {h:.3f} m, {len(seg.legs)} legs detected")
 
     objects: list[ObjectSpec] = [support]
+    hull_centres: list[np.ndarray] = []
+    pairs = []                     # (cluster, object spec) kept, for cutting objects out of the background
+    centres = [np.asarray(cl.shape["center"] if getattr(cl, "shape", None) else cl.rect["center"], float)
+               for cl in seg.objects]
+    # Parse pre-pass: silhouette hulls of every movable instance, unsplit, to find double detections
+    # (a bottle also detected as a "mouse") before neighbours are separated from each other.
+    duplicate_of: dict[int, int] = {}
+    pre: dict[int, dict] = {}
+    if pages is not None and detections is not None:
+        from realsim.scene.parse import object_hull
+        from realsim.scene.segment import CLASS_PRIORS as _CP
+
+        for k, cl in enumerate(seg.objects):
+            lab = labels[k] if k < len(labels) else None
+            if lab and _CP.get(lab, ("static",))[0] == "dynamic":
+                _, inf = object_hull(recon, detections, 2, centres[k], h, half_xy=0.09)
+                if "center" in inf:
+                    pre[k] = inf
+        order = sorted(pre, key=lambda k: -pre[k]["voxels"])
+        for a_i, a in enumerate(order):
+            if a in duplicate_of:
+                continue
+            for b in order[a_i + 1:]:
+                if b not in duplicate_of and np.linalg.norm(np.subtract(pre[a]["center"], pre[b]["center"])) < 0.035:
+                    duplicate_of[b] = a
+        centres = [np.asarray(pre[k]["center"]) if k in pre else q for k, q in enumerate(centres)]
+        # Static neighbours (a laptop whose mask bled over the can beside it) give up the space the
+        # parsed movable objects occupy, so their colliders do not start inside each other.
+        from realsim.recon.align import min_area_rect
+
+        movers = [(np.asarray(pre[k]["center"]), min(pre[k]["radius"] + 0.012, 0.07))
+                  for k in pre if k not in duplicate_of]
+        for k, cl in enumerate(seg.objects):
+            if k in pre or not movers:
+                continue
+            keep = np.ones(len(cl.points), bool)
+            for q, rad in movers:
+                keep &= np.hypot(cl.points[:, 0] - q[0], cl.points[:, 1] - q[1]) > rad
+            if 20 <= keep.sum() < len(keep):
+                cl.points, cl.colors = cl.points[keep], cl.colors[keep]
+                cl.rect = min_area_rect(cl.points[:, :2])
+                cl.z_max = float(cl.points[:, 2].max())
     for k, cl in enumerate(seg.objects):
         oid = f"obj_{k:02d}"
         model = om.model_object(cl, h)
@@ -162,9 +209,53 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
                 band = vx[(vx[:, 2] > h + 0.01) & (vx[:, 2] < h + min(0.06, model.height * 0.6))]
                 if len(band) > 30:
                     model.pos[:2] = np.median(band[:, :2], axis=0)
-        geoms, how = om.collision_geoms(model, assets, oid, use_coacd and dynamic)
+        hull = None
+        if pages is not None and dynamic and detections is not None:
+            # Object parse: rebuild the movable object from its silhouettes (scene/parse.py) - stereo
+            # loses the shiny or clear upper half of cans and bottles, the masks do not.
+            from realsim.scene.parse import object_hull
+            from realsim.scene.segment import MIN_HEIGHT, RADIUS, ROUND
+
+            if k in duplicate_of:
+                log.setdefault("parse", {})[oid] = {"duplicate_of": f"obj_{duplicate_of[k]:02d}"}
+                pairs.append((cl, h + 0.3))
+                continue
+            near = [q for j, q in enumerate(centres)
+                    if j != k and j not in duplicate_of and 0.005 < np.linalg.norm(q - model.pos[:2]) < 0.2]
+            hull, hinfo = object_hull(recon, detections, 2, model.pos[:2], h,
+                                      half_xy=max(0.07, float(np.max(model.mesh_local.extents[:2])) * 0.8),
+                                      neighbours=near)
+            log.setdefault("parse", {})[oid] = hinfo
+            if hull is not None and any(np.linalg.norm(np.asarray(hinfo["center"]) - q) < 0.035
+                                        for q in hull_centres):
+                # A second detection of an object already parsed (e.g. a bottle also called "mouse").
+                log["parse"][oid]["duplicate"] = True
+                pairs.append((cl, h + hinfo["height"]))
+                continue
+            if hull is not None:
+                hull_centres.append(np.asarray(hinfo["center"]))
+            if hull is not None and getattr(cl, "shape", None) and cl.shape["type"] == "cylinder":
+                rmin, rmax = RADIUS.get(label, (0.02, 0.07))
+                H_ = float(np.clip(hinfo["height"], MIN_HEIGHT.get(label, 0.05), ROUND.get(label, 0.4)))
+                r_ = float(np.clip(hinfo["radius"] * 0.9, rmin, rmax))
+                model.pos = np.array([hinfo["center"][0], hinfo["center"][1], h + H_ / 2])
+                model.height = H_
+                model.primitive = Geom(type="cylinder", size=[r_, H_ / 2], pos=[0.0, 0.0, 0.0])
+                model.mesh_local = trimesh.creation.cylinder(radius=r_, height=H_, sections=24)
+                model.volume = float(np.pi * r_ * r_ * H_)
+        # A concave static object (an open laptop) next to a parsed movable one gets a convex
+        # decomposition, so its collider hugs the lid and base instead of filling the gap the can is in.
+        crowding = any(np.linalg.norm(np.asarray(pre[j]["center"]) - model.pos[:2])
+                       < float(np.max(model.mesh_local.extents[:2])) / 2 + pre[j]["radius"]
+                       for j in pre if j != k and j not in duplicate_of) if pages is not None and detections is not None else False
+        geoms, how = om.collision_geoms(model, assets, oid, use_coacd and (dynamic or crowding))
         body = homogeneous(quat_to_mat(yaw_quat(model.yaw)), model.pos)
-        if pages is not None:
+        if hull is not None:
+            stats = bake(hull, recon, assets / f"{oid}.obj", atlas=1024, max_faces=12_000,
+                         world_to_local=np.linalg.inv(body))
+            vis_meshes, vis_textures = [f"assets/{oid}.obj"], [f"assets/{stats['texture']}"]
+            stats["parse"] = "visual hull"
+        elif pages is not None:
             # Visual = the object's own faces of the photogrammetry mesh, with their texture.
             vis_meshes, vis_textures = [], []
             for pk, page in enumerate(pages):
@@ -198,6 +289,7 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
             confidence=float(np.clip(stats["seen_fraction"], 0, 1)),
             notes=f"{how}; extents {np.round(size, 3).tolist()} m; texture seen {stats['seen_fraction']:.0%}"))
         log["objects"].append({"id": oid, "collision": how, **stats})
+        pairs.append((cl, objects[-1].pos[2] + objects[-1].half_extents()[2]))
 
     for k, cl in enumerate(seg.obstacles):
         z0, z1 = 0.0, cl.z_max
@@ -254,8 +346,8 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
                       & (loc[:, 1] > b["ymin"] + 0.25) & (loc[:, 1] < b["ymax"] - 0.25))
             near_desk = _in_rect(c[:, :2], rect, 0.35)
             keep = inside & (near_desk | ((c[:, 2] > 0.12) & (np.linalg.norm(loc, axis=1) < 3.0)))
-            for cl, o in zip(seg.objects, objects[1:1 + len(seg.objects)]):
-                keep &= ~_object_faces(page, cl, h, o.pos[2] + o.half_extents()[2])
+            for cl, top in pairs:
+                keep &= ~_object_faces(page, cl, h, top)
             if page["texture"] is None or not keep.any():
                 continue
             _write_piece(assets / f"room_p{pk}.obj", page, np.flatnonzero(keep))
