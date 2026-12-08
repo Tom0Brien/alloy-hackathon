@@ -236,6 +236,19 @@ the textures were smeared. Three changes fix this:
    - **Enhancement** is limited to the desk volume. Only the desk gets the video's pixels, and the sky
      and floor are not painted with the filmed room.
 
+8. **Full-resolution stereo and per-object refinement (`recon/photogrammetry.py`,
+   `scene/refine.py`).** At half resolution the stereo depth on a desk filmed from about 1 m wobbles
+   by roughly 1 cm, which is as tall as a laptop's keyboard, so small objects fell apart. Densifying
+   at full resolution (capped at 1440 px, 4 neighbour views) gives 3.0M dense points instead of
+   1.8M. It took 79 min on 2 CPU cores for 120 frames, and minutes with a CUDA build of OpenMVS. With
+   it, laptops come out whole (keyboard, trackpoint and lid together), and cables, the mouse and the
+   cans are legible. Static objects with enough support are then rebuilt one by one. Dense points
+   are labelled by multi-view mask voting: a point must lie inside the object's (eroded) mask in
+   most views that see it. Each object's points then go through screened Poisson, and the surface is
+   baked from the full-resolution frames. When there is no floor in view, a handheld-camera prior
+   gives the provisional scale that the object-size check corrects. Place targets that are blocked
+   or out of reach move to the nearest free, reachable spot on the desk.
+
 Measured against the video at its own camera poses (`realsim validate`):
 
 | | PSNR | SSIM |
@@ -245,6 +258,8 @@ Measured against the video at its own camera poses (`realsim validate`):
 | + photographic backdrop | 17.1 dB | 0.63 |
 | + true metric scale (room box refitted, desk patch lowered) | 16.6 dB | 0.59 |
 | + object parse (visual hulls) | 16.3 dB | 0.58 |
+| studio environment, half-res stereo (room deliberately not reproduced) | 9.1 dB | 0.35 |
+| studio environment, full-res stereo + refinement | 10.9 dB | 0.45 |
 
 With the studio environment, the whole-frame PSNR/SSIM against the video (9.1 dB / 0.35) is no
 longer meaningful, because the room is deliberately not reproduced. Compare the desk region, or use

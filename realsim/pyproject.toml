@@ -36,7 +36,7 @@ agent = ["claude-agent-sdk>=0.2", "anthropic>=0.60"]
 # Image-model enhancement backends.
 enhance = ["google-genai>=1.30", "openai>=2.0"]
 # 2D instance masks (YOLOv8-seg) lifted to 3D for the photogrammetry path.
-instances = ["ultralytics>=8.3"]
+instances = ["ultralytics>=8.3", "open3d>=0.18"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.scripts]
