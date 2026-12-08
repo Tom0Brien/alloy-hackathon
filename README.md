@@ -165,8 +165,8 @@ head is visible at the back left).*
 
 ![Google Robot picking the Red Bull can](docs/desk_hq_robot.jpg)
 
-*The Google Robot picks the Red Bull can and places it 1.9 cm from the target, upright, with nothing
-else disturbed. The observer viewpoint is chosen by ray-casting a ring of candidate views for clear lines of
+*The Google Robot picks the Red Bull can and places it 1.4 cm from the target, upright, with nothing
+else disturbed. Placement now also avoids standing where the arm would sweep other movable objects. The observer viewpoint is chosen by ray-casting a ring of candidate views for clear lines of
 sight to the robot and its target, preferring directions the video was filmed from.*
 
 The earlier CPU path guessed depth one frame at a time (MiDaS) and fused it in a TSDF. Single-image
@@ -208,6 +208,16 @@ the textures were smeared. Three changes fix this:
    laptop. Autofix repeats its freeze pass, because freezing one object can unsettle the object next
    to it.
 
+6. **Object parse from silhouettes (`scene/parse.py`).** Stereo loses the shiny or clear upper half of
+   cans and bottles. Each movable instance is rebuilt as a visual hull: in every view, the YOLO mask
+   containing the object's axis carves a 2 mm voxel grid. A pixel outside the mask only carves when
+   nothing nearer the camera is there (the scene depth is the z-test), so an occluder does not bite a
+   hole. The hull is meshed with marching cubes, baked with the video's pixels, and sets the
+   collider's size and centre. A pre-pass removes double detections (the silver bottle was also
+   detected as a "mouse"). Neighbours split the space between them, and a concave static object
+   beside a movable one (an open laptop next to two cans) gets a convex decomposition. With that, no
+   movable object has to be frozen any more.
+
 Measured against the video at its own camera poses (`realsim validate`):
 
 | | PSNR | SSIM |
@@ -216,6 +226,10 @@ Measured against the video at its own camera poses (`realsim validate`):
 | + OpenMVS photogrammetry | 15.0 dB | 0.59 |
 | + photographic backdrop | 17.1 dB | 0.63 |
 | + true metric scale (room box refitted, desk patch lowered) | 16.6 dB | 0.59 |
+| + object parse (visual hulls) | 16.3 dB | 0.58 |
+
+PSNR/SSIM barely move with the parse. It changes small objects, and most pixels are desk and room.
+What it fixes is the objects the robot handles and the cameras look at closely.
 
 `render/replay.py` re-renders a rollout along the phone's own smoothed camera path, next to the real
 video. This is the most direct visual check of how faithful the twin is.
