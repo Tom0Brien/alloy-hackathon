@@ -71,8 +71,8 @@ def face_colours(page: dict, image: np.ndarray, sel: np.ndarray) -> np.ndarray:
     return image[y, x, :3].astype(np.float32)
 
 
-def drop_desk_skin(page: dict, image: np.ndarray, sel: np.ndarray, h: float, band: float = 0.012,
-                   tol: float = 30.0) -> np.ndarray:
+def drop_desk_skin(page: dict, image: np.ndarray, sel: np.ndarray, h: float, band: float = 0.015,
+                   tol: float = 34.0) -> np.ndarray:
     """Faces within `band` of the desk that are coloured like the desk are the desk itself (now a
     clean plane), not things on it: a laptop's keyboard is dark, a sheet of paper is white."""
     if len(sel) == 0:

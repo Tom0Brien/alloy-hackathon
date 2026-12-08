@@ -328,10 +328,31 @@ def reconstruct_photogrammetry(run: Run, video: Path | None = None, max_frames: 
         if not dets:
             raise ImportError
         inst = lift(recon, V[above], dets, stride=2, assoc_dist=0.04)
-        np.savez_compressed(run.recon / "instances.npz", labels=np.array([i.label for i in inst]),
-                            scores=np.array([i.score for i in inst]), views=np.array([i.views for i in inst]),
-                            **{f"points_{k}": V[above][i.vertex_ids].astype(np.float32) for k, i in enumerate(inst)})
-        n_inst = len(inst)
+        found = [(i.label, i.score, i.views, V[above][i.vertex_ids], "mesh") for i in inst]
+        # Mask tracking on the dense cloud (recon/instances.py: track_lift) gives whole objects -
+        # a laptop with its keyboard, not a lid. Objects it cannot support (shiny cans with few
+        # stereo points) keep their mesh-vertex instances.
+        from realsim.recon.instances import track_lift
+        from realsim.scene.refine import load_dense_cloud
+
+        dense = load_dense_cloud(run)
+        if dense is not None:
+            from scipy.spatial import cKDTree
+
+            Pd = dense["points"]
+            Pd = Pd[(Pd[:, 2] > h - 0.005) & (Pd[:, 2] < h + 0.6)
+                    & (np.abs(Pd[:, 0]) < rect["size"][0] / 2 + margin) & (np.abs(Pd[:, 1]) < rect["size"][1] / 2 + margin)]
+            tracks = track_lift(recon, Pd, dets, stride=2)
+            tracked = [(t.label, t.score, t.views, Pd[t.vertex_ids], "track") for t in tracks]
+            if tracked:
+                tree = cKDTree(np.concatenate([t[3] for t in tracked]))
+                rest = [f for f in found if np.mean(tree.query(f[3])[0] < 0.02) < 0.5]
+                found = tracked + rest
+        np.savez_compressed(run.recon / "instances.npz", labels=np.array([f[0] for f in found]),
+                            scores=np.array([f[1] for f in found]), views=np.array([f[2] for f in found]),
+                            source=np.array([f[4] for f in found]),
+                            **{f"points_{k}": f[3].astype(np.float32) for k, f in enumerate(found)})
+        n_inst = len(found)
     except ImportError:
         pass
     stats = {"instances": n_inst, "frames": len(images), "sfm_points": model.num_points3D(),

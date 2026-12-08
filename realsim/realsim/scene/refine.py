@@ -33,7 +33,9 @@ def load_dense_cloud(run: Run, mvs_dir: str = "mvs") -> dict | None:
     """OpenMVS's dense cloud in the aligned (metric, gravity-up) frame; cached as recon/dense.npz."""
     cache = run.recon / "dense.npz"
     ply = run.recon / mvs_dir / "scene_dense.ply"
-    if cache.exists() and (not ply.exists() or cache.stat().st_mtime > ply.stat().st_mtime):
+    al_path = run.recon / "alignment.json"
+    newer = max(ply.stat().st_mtime if ply.exists() else 0, al_path.stat().st_mtime if al_path.exists() else 0)
+    if cache.exists() and cache.stat().st_mtime > newer:
         z = np.load(cache)
         return {k: z[k] for k in z.files}
     if not ply.exists():

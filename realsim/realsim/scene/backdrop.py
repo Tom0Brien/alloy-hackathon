@@ -82,7 +82,7 @@ def fit_room(points: np.ndarray, cam_pos: np.ndarray, table_rect: dict | None, y
 
 def median_colours(recon: Reconstruction, X: np.ndarray, normals: np.ndarray, chunk: int = 60_000,
                    occlusion_margin: float = 0.12, min_cos: float = 0.12,
-                   occlusion_rel: float = 0.03) -> tuple[np.ndarray, np.ndarray]:
+                   occlusion_rel: float = 0.03, exclude: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Per-point median colour over the frames that see the point unoccluded (the reconstruction's
     rendered depth is the z-test) and not too obliquely. Returns (colours Nx3 uint8, covered N bool)."""
     N = recon.n
@@ -113,6 +113,8 @@ def median_colours(recon: Reconstruction, X: np.ndarray, normals: np.ndarray, ch
             ui, vi = u[idx].astype(int), v[idx].astype(int)
             d = recon.depth[i, vi, ui]
             vis = (d <= 0) | (d > z[idx] - occlusion_margin - occlusion_rel * z[idx])
+            if exclude is not None and i in exclude:
+                vis &= ~exclude[i][vi, ui]
             idx, ui, vi = idx[vis], ui[vis], vi[vis]
             samples[idx, i] = recon.images[i, vi, ui]
             weight[idx, i] = cosang[idx] / np.maximum(dist[idx], 0.3)
@@ -183,14 +185,15 @@ def refine_cylinder(recon: Reconstruction, center_xy, radius_range, z0: float, h
 
 def texture_plane(recon: Reconstruction, plane: Plane, texel: float = 0.006, max_side: int = 2048,
                   chunk: int = 60_000, occlusion_margin: float = 0.12,
-                  occlusion_rel: float = 0.03) -> tuple[np.ndarray, np.ndarray]:
+                  occlusion_rel: float = 0.03, exclude: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Median-of-views colour per texel. Returns (texture HxWx3 uint8, coverage HxW bool)."""
     Lu, Lv = np.linalg.norm(plane.u), np.linalg.norm(plane.v)
     W = int(np.clip(round(Lu / texel), 16, max_side))
     H = int(np.clip(round(Lv / texel), 16, max_side))
     jj, ii = np.meshgrid((np.arange(W) + 0.5) / W, (np.arange(H) + 0.5) / H)
     X = plane.origin + jj.reshape(-1, 1) * plane.u + ii.reshape(-1, 1) * plane.v
-    out, cov = median_colours(recon, X, plane.normal[None], chunk, occlusion_margin, occlusion_rel=occlusion_rel)
+    out, cov = median_colours(recon, X, plane.normal[None], chunk, occlusion_margin, occlusion_rel=occlusion_rel,
+                              exclude=exclude)
     return out.reshape(H, W, 3), cov.reshape(H, W)
 
 
@@ -256,7 +259,8 @@ def textured_cylinder(recon: Reconstruction, center_xy, radius: float, z0: float
 
 
 def build_backdrop(recon: Reconstruction, points: np.ndarray, table_rect: dict, assets: Path,
-                   texel: float = 0.006, fallback: dict | None = None) -> tuple[list[str], list[str], dict]:
+                   texel: float = 0.006, fallback: dict | None = None,
+                   exclude: dict | None = None) -> tuple[list[str], list[str], dict]:
     """Writes assets/backdrop_<plane>.obj/.png; returns (meshes, textures, info)."""
     from realsim.scene.texture import push_pull_fill, write_obj
 
@@ -264,7 +268,7 @@ def build_backdrop(recon: Reconstruction, points: np.ndarray, table_rect: dict, 
     meshes, textures = [], []
     info["coverage"] = {}
     for p in planes:
-        tex, cov = texture_plane(recon, p, texel=texel if p.name == "floor" else texel * 1.5)
+        tex, cov = texture_plane(recon, p, texel=texel if p.name == "floor" else texel * 1.5, exclude=exclude)
         frac = float(cov.mean())
         info["coverage"][p.name] = round(frac, 3)
         if frac < 0.02:

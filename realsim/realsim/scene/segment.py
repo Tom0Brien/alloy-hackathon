@@ -239,6 +239,18 @@ def clusters_from_instances(path, mesh: trimesh.Trimesh, surface_height: float) 
                 cl.shape = shape
                 out.append((label, float(z["scores"][k]), cl))
                 continue
+        if "source" in z.files and str(z["source"][k]) == "track" and label not in ROUND:
+            # Mask-tracked on the dense cloud: these points already are the whole object.
+            pts = p[p[:, 2] > surface_height + 0.002]
+            if len(pts) > 30000:
+                pts = pts[np.random.default_rng(0).choice(len(pts), 30000, replace=False)]
+            if len(pts) >= 30:
+                _, nn = tree.query(pts)
+                cols = colors[nn] if colors is not None else np.full((len(pts), 3), 128, np.uint8)
+                out.append((label, float(z["scores"][k]),
+                            Cluster(pts, cols, min_area_rect(pts[:, :2]), float(surface_height),
+                                    float(np.percentile(pts[:, 2], 99)))))
+            continue
         cand_idx = np.flatnonzero(above & (np.linalg.norm(V[:, :2] - c, axis=1) < R + 0.02))
         if len(cand_idx) < 30:
             continue
