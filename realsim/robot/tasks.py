@@ -176,6 +176,51 @@ class Rollout:
             from realsim.render.hybrid import SplatScene
             self.splat = SplatScene(run.splat)
 
+    def _free_spot(self, oid: str, start_xy, want_xy, half) -> tuple[np.ndarray, bool]:
+        """The requested place target if it is free, else the nearest free spot. Free means on the
+        support, within reach, clear of every other object's footprint (plus the held object's
+        radius and a margin), with the straight carry path clear of anything taller than the desk."""
+        from realsim.robot.compose import _dist_to_footprint
+
+        sup = self.spec.supports()[0]
+        top = sup.collision[0]
+        r_obj = float(max(half[0], half[1]))
+        others = [o for o in self.spec.objects if o.id != oid and o.role != "support"]
+        tall = [o for o in others if o.pos[2] + o.half_extents()[2] > top.pos[2] + top.size[2] + 0.1]
+        c, s_ = np.cos(self.placement.yaw), np.sin(self.placement.yaw)
+        shoulder = np.asarray(self.placement.pos[:2]) + np.array([[c, -s_], [s_, c]]) @ np.asarray(self.robot.shoulder[:2])
+        reach = self.robot.reach * 0.9
+
+        def free(xy) -> float:
+            if abs(xy[0] - top.pos[0]) > top.size[0] - r_obj - 0.02 or abs(xy[1] - top.pos[1]) > top.size[1] - r_obj - 0.02:
+                return None
+            if np.linalg.norm(xy - shoulder) > reach:
+                return None
+            clear = min([_dist_to_footprint(o, xy) for o in others] or [1.0]) - r_obj
+            # The object is carried ~10 cm up: only things taller than that block the way.
+            path = min([_dist_to_footprint(o, start_xy + f * (xy - start_xy))
+                        for o in tall for f in np.linspace(0.25, 1.0, 6)] or [1.0]) - r_obj
+            return min(clear, path + 0.01)
+
+        want = np.asarray(want_xy, float)
+        f0 = free(want)
+        if f0 is not None and f0 >= 0.02:
+            return want, False
+        # Nearest free spot; if the desk is crowded everywhere, the roomiest reachable one.
+        best, best_key = want, None
+        for rad in np.arange(0.05, 0.6, 0.025):
+            for a in np.linspace(0, 2 * np.pi, 24, endpoint=False):
+                xy = want + rad * np.array([np.cos(a), np.sin(a)])
+                if np.linalg.norm(xy - np.asarray(start_xy)) < 0.08:
+                    continue
+                f = free(xy)
+                if f is None:
+                    continue
+                key = (f >= 0.02, -rad if f >= 0.02 else f)
+                if best_key is None or key > best_key:
+                    best, best_key = xy, key
+        return best, best_key is not None
+
     def _clear_grip_yaw(self, oid: str, p0, half, grasp_z: float, base_to_obj: float) -> float:
         """For a round object any closing direction works, so close the fingers where there is room:
         the yaw whose two fingertips are farthest from neighbouring objects (a can beside a laptop is
@@ -230,6 +275,9 @@ class Rollout:
             target_xy = np.array(self._object_state(task.place_near)[0][:2]) + np.array(task.offset)
         else:
             target_xy = np.array(task.place_xy)
+        target_xy, moved = self._free_spot(task.object, p0[:2], target_xy, obj.half_extents())
+        if moved:
+            print(f"{task.name}: place target moved to free desk at {np.round(target_xy, 3).tolist()}", flush=True)
         half = obj.half_extents()
         # Close the fingers across the object's narrow horizontal axis.
         axes = R0[:2, :2]

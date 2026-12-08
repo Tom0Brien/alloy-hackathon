@@ -177,6 +177,21 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
                 cl.points, cl.colors = cl.points[keep], cl.colors[keep]
                 cl.rect = min_area_rect(cl.points[:, :2])
                 cl.z_max = float(cl.points[:, 2].max())
+    # Object refinement (scene/refine.py): label the dense MVS points by multi-view mask voting and
+    # rebuild each static object as one closed surface from its own points.
+    refined_pts = None
+    dense_lab = None
+    hires = None
+    if pages is not None and detections is not None and environment == "studio":
+        from realsim.scene.refine import hires_recon, label_points, load_dense_cloud
+
+        dense = load_dense_cloud(run)
+        if dense is not None:
+            Pd = dense["points"]
+            m_ = (Pd[:, 2] > h - 0.01) & (Pd[:, 2] < h + 0.6) & _in_rect(Pd[:, :2], rect, 0.05)
+            dense_P, dense_N = Pd[m_], dense["normals"][m_]
+            dense_lab = label_points(dense_P, recon, detections, 2, [cl.points for cl in seg.objects])
+            refined_pts = []
     for k, cl in enumerate(seg.objects):
         oid = f"obj_{k:02d}"
         model = om.model_object(cl, h)
@@ -256,7 +271,23 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
                        for j in pre if j != k and j not in duplicate_of) if pages is not None and detections is not None else False
         geoms, how = om.collision_geoms(model, assets, oid, use_coacd and (dynamic or crowding))
         body = homogeneous(quat_to_mat(yaw_quat(model.yaw)), model.pos)
-        if hull is not None:
+        surf = None
+        if dense_lab is not None and not dynamic and np.count_nonzero(dense_lab == k) >= 2000:
+            from realsim.scene.refine import object_surface
+
+            surf, rinfo = object_surface(dense_P[dense_lab == k], dense_N[dense_lab == k], h)
+            log.setdefault("refine", {})[oid] = rinfo
+        if surf is not None:
+            if hires is None:
+                from realsim.scene.refine import hires_recon
+
+                hires = hires_recon(run, recon, every=3)
+            stats = bake(surf, hires, assets / f"{oid}.obj", atlas=2048, max_faces=25_000,
+                         world_to_local=np.linalg.inv(body))
+            vis_meshes, vis_textures = [f"assets/{oid}.obj"], [f"assets/{stats['texture']}"]
+            stats["refined"] = "dense points + mask voting + Poisson"
+            refined_pts.append(dense_P[dense_lab == k])
+        elif hull is not None:
             stats = bake(hull, recon, assets / f"{oid}.obj", atlas=1024, max_faces=12_000,
                          world_to_local=np.linalg.inv(body))
             vis_meshes, vis_textures = [f"assets/{oid}.obj"], [f"assets/{stats['texture']}"]
@@ -370,6 +401,12 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
         for pk, page in enumerate(pages):
             c = page["centers"]
             keep = _in_rect(c[:, :2], rect, -0.01) & (c[:, 2] > h + 0.0015) & (c[:, 2] < h + 0.6)
+            if refined_pts:
+                # The refined objects already draw these faces (a keyboard that used to be loose).
+                from scipy.spatial import cKDTree
+
+                dd, _ = cKDTree(np.concatenate(refined_pts)).query(c, distance_upper_bound=0.008)
+                keep &= ~np.isfinite(dd)
             for cl, top in pairs:
                 keep &= ~_object_faces(page, cl, h, top)
             sel = np.flatnonzero(keep)

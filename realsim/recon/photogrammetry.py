@@ -41,8 +41,9 @@ def _run(cmd: list[str], cwd: Path, log: str) -> None:
         subprocess.run(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT, check=True)
 
 
-def run_openmvs(ws: Path, out: Path, threads: int = 0, densify_level: int = 1, refine: bool = False,
-                texture_level: int = 0, max_texture: int = 4096, decimate: float = 0.5) -> Path:
+def run_openmvs(ws: Path, out: Path, threads: int = 0, densify_level: int = 0, refine: bool = False,
+                texture_level: int = 0, max_texture: int = 4096, decimate: float = 0.5,
+                max_resolution: int = 1440, number_views: int = 4) -> Path:
     """COLMAP undistorted workspace -> textured OBJ. Each step is skipped if its output exists."""
     b = openmvs_bin()
     out.mkdir(parents=True, exist_ok=True)
@@ -51,10 +52,13 @@ def run_openmvs(ws: Path, out: Path, threads: int = 0, densify_level: int = 1, r
         _run([str(b / "InterfaceCOLMAP"), "-i", str(ws), "-o", "scene.mvs", "--image-folder", str(ws / "images")],
              out, "interface.log")
     if not (out / "scene_dense.mvs").exists():
-        # --roi-border: OpenMVS crops the dense cloud to a region of interest around the sparse points;
-        # widen it so the floor, chairs and walls (room context) survive.
+        # Full resolution (capped at 1440 px) with 4 neighbour views: at half resolution the depth noise
+        # on a desk filmed from ~1 m is about +-1 cm, as tall as a laptop's keyboard, and small objects
+        # fall apart. This setting took 79 min on 2 CPU cores for 120 frames (minutes on a GPU build);
+        # densify_level=1 is the quick preview (20 min). --roi-border keeps the room context.
         _run([str(b / "DensifyPointCloud"), "scene.mvs", "--resolution-level", str(densify_level),
-              "--number-views", "6", "--roi-border", "150", *t], out, "densify.log")
+              "--max-resolution", str(max_resolution), "--number-views", str(number_views),
+              "--roi-border", "150", *t], out, "densify.log")
     # RefineMesh is off by default: on CPU it decimates to its working resolution first (786k -> 120k
     # faces here), which costs more detail than the photometric refinement gains.
     # OpenMVS >= 2.x keeps meshes in separate .ply files next to the scene; later tools take -m.
@@ -251,7 +255,16 @@ def reconstruct_photogrammetry(run: Run, video: Path | None = None, max_frames: 
                            backend="photogrammetry")
 
     raw = copy.deepcopy(recon)
-    al = align(recon, table_height=table_height, known_scale=scale)
+    try:
+        al = align(recon, table_height=table_height, known_scale=scale)
+    except RuntimeError:
+        # No floor in view to scale by: start from a handheld-camera prior (the phone ~0.7 m above
+        # the work surface); the object-size check below then measures the scale properly.
+        al1 = align(recon, known_scale=1.0)
+        cam_h = float(np.median((recon.cam_to_world[:, :3, 3] @ al1.transform[:3, :3].T)[:, 2]
+                                + al1.transform[2, 3])) - al1.work_surface_height
+        al = align(recon, table_height=table_height, known_scale=0.7 / max(cam_h, 1e-6))
+        al.notes.append("no floor in view: provisional scale from camera height above the surface")
     recon.apply_similarity(al.transform, al.scale)
     # Check the scale against the objects in the scene (laptops, phones, bottles, mice, cans): the
     # table-height rule silently mistakes chair seats for the floor. Detections are scale-free and
