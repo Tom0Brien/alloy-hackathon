@@ -163,3 +163,120 @@ def lift(recon: Reconstruction, vertices: np.ndarray, detections: list[list[dict
                                   len(frames)))
     instances.sort(key=lambda x: -len(x.vertex_ids))
     return instances
+
+
+def track_lift(recon: Reconstruction, points: np.ndarray, detections: list[list[dict]], stride: int = 1,
+               depth_tol: float = 0.02, erode_px: int = 4, link: float = 0.3, min_frac: float = 0.6,
+               min_points: int = 150) -> list[Instance]:
+    """Objects from masks that see the same 3D points (mask tracking by shared geometry).
+
+    Each (eroded) mask in each frame claims the dense points it covers and sees (z-test against
+    the reconstruction's depth). Two masks of the same class in different frames are the same object
+    when they share a large part of their points (|A n B| / max(|A|, |B|) >= `link`); union-find
+    makes tracks. A point then belongs to the track whose masks contain it in at least `min_frac` of
+    the views that see it. Unlike associating masks by 3D centroid, this does not split one laptop
+    into lid and keyboard, or merge two cans standing side by side."""
+    import cv2
+    from scipy.sparse import csr_matrix
+
+    rows, cols, labels, scores, frames = [], [], [], [], []
+    seen = np.zeros(len(points), np.int32)
+    H, W = recon.hw
+    kernel = np.ones((2 * erode_px + 1,) * 2, np.uint8) if erode_px else None
+    for fi, dets in enumerate(detections):
+        i = fi * stride
+        if i >= recon.n or not dets:
+            continue
+        w2c = np.linalg.inv(recon.cam_to_world[i])
+        pc = points @ w2c[:3, :3].T + w2c[:3, 3]
+        z = pc[:, 2]
+        K = recon.K[i]
+        u = np.round(pc[:, 0] / np.maximum(z, 1e-6) * K[0, 0] + K[0, 2]).astype(int)
+        v = np.round(pc[:, 1] / np.maximum(z, 1e-6) * K[1, 1] + K[1, 2]).astype(int)
+        ok = np.flatnonzero((z > 0.1) & (u >= 0) & (u < W) & (v >= 0) & (v < H))
+        d = recon.depth[i, v[ok], u[ok]]
+        vis = ok[(d > 0) & (np.abs(d - z[ok]) < depth_tol + 0.01 * z[ok])]
+        seen[vis] += 1
+        for det in dets:
+            m = det["mask"]
+            if kernel is not None:
+                m = cv2.erode(m.astype(np.uint8), kernel) > 0
+            inside = vis[m[v[vis], u[vis]]]
+            if len(inside) < 30:
+                continue
+            k = len(labels)
+            rows.append(np.full(len(inside), k))
+            cols.append(inside)
+            labels.append(det["label"])
+            scores.append(det["score"])
+            frames.append(i)
+    if not labels:
+        return []
+    M = csr_matrix((np.ones(sum(len(r) for r in rows), np.float32), (np.concatenate(rows), np.concatenate(cols))),
+                   shape=(len(labels), len(points)))
+    size = np.asarray(M.sum(1)).ravel()
+    C = (M @ M.T).tocoo()
+    parent = list(range(len(labels)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    # Overlap normalised by the LARGER mask: a mask covering two laptops must not bridge them.
+    ov = C.data / np.maximum(size[C.row], size[C.col])
+    order = np.argsort(-ov)
+    for e in order:
+        a, b = C.row[e], C.col[e]
+        if a >= b or frames[a] == frames[b] or labels[a] != labels[b]:
+            continue
+        if ov[e] >= link:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+    roots = np.array([find(a) for a in range(len(labels))])
+    uniq, track = np.unique(roots, return_inverse=True)
+    # Votes per (point, track).
+    T = csr_matrix((np.ones(len(labels), np.float32), (track, np.arange(len(labels)))),
+                   shape=(len(uniq), len(labels)))
+    V = (T @ M).tocsc()                                   # tracks x points
+    best = np.asarray(V.argmax(0)).ravel()
+    vmax = np.asarray(V.max(0).todense()).ravel()
+    keep = (vmax >= 3) & (vmax >= min_frac * np.maximum(seen, 1))
+    out = []
+    for t in range(len(uniq)):
+        ids = np.flatnonzero(keep & (best == t))
+        if len(ids) < min_points:
+            continue
+        members = np.flatnonzero(track == t)
+        labs, cnt = np.unique(np.array(labels)[members], return_counts=True)
+        out.append(Instance(label=str(labs[cnt.argmax()]), score=float(np.mean(np.array(scores)[members])),
+                            vertex_ids=ids, views=int(len(set(np.array(frames)[members])))))
+    out.sort(key=lambda x: -len(x.vertex_ids))
+    return out
+
+
+def detect_people(recon: Reconstruction, conf: float = 0.25, dilate_px: int = 15) -> dict[int, np.ndarray]:
+    """{frame: bool mask} of people in each frame (YOLO "person"), dilated: pixels a photographic
+    backdrop must not take colour from."""
+    import cv2
+    from ultralytics import YOLO
+
+    model = YOLO(str(_weights()))
+    out = {}
+    H, W = recon.hw
+    for i in range(recon.n):
+        r = model.predict(recon.images[i][:, :, ::-1], conf=conf, classes=[0], retina_masks=True,
+                          imgsz=1024, verbose=False)[0]
+        m = np.zeros((H, W), bool)
+        if r.masks is not None:
+            for mk in r.masks.data.cpu().numpy():
+                mk = mk > 0.5
+                if mk.shape != (H, W):
+                    mk = cv2.resize(mk.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+                m |= mk
+        if dilate_px and m.any():
+            m = cv2.dilate(m.astype(np.uint8), np.ones((2 * dilate_px + 1,) * 2, np.uint8)) > 0
+        out[i] = m
+    return out

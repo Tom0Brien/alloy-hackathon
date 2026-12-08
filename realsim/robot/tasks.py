@@ -119,7 +119,7 @@ def _add_observer(world, run: Run, spec: SceneSpec, placement: Placement, resolu
     cam_dirs = (cams[:, :2] - C[:2]) / np.linalg.norm(cams[:, :2] - C[:2], axis=1, keepdims=True)
     best_view, best_s = None, -np.inf
     for az in np.radians(np.arange(0, 360, 15)):
-        for radius, elev in ((1.5, 0.75), (1.9, 0.95), (2.3, 1.1)):
+        for radius, elev in ((1.1, 0.6), (1.5, 0.75), (1.9, 0.95), (2.3, 1.1)):
             dxy = np.array([np.cos(az), np.sin(az)])
             p = np.array([C[0] + radius * dxy[0], C[1] + radius * dxy[1], C[2] + elev])
             clear = 0
@@ -130,6 +130,10 @@ def _add_observer(world, run: Run, spec: SceneSpec, placement: Placement, resolu
                 hit_robot = geomid[0] >= 0 and model.geom_bodyid[geomid[0]] in robot_bodies
                 if dist < 0 or dist > np.linalg.norm(vec) - 0.12 or hit_robot:
                     clear += 1
+            # Stay within the region the video was filmed from: the room backdrop is only right
+            # from viewpoints like the capture's (from outside it, walls show what was in front of them).
+            if np.any(p[:2] < cams[:, :2].min(0) - 0.3) or np.any(p[:2] > cams[:, :2].max(0) + 0.3):
+                continue
             # the camera itself must be in free space
             inside = mujoco.mj_ray(model, data, p, np.array([0.0, 0.0, -1.0]), None, 1, -1, np.zeros(1, np.int32))
             near_filmed = float(np.max(cam_dirs @ dxy))

@@ -249,6 +249,23 @@ the textures were smeared. Three changes fix this:
    gives the provisional scale that the object-size check corrects. Place targets that are blocked
    or out of reach move to the nearest free, reachable spot on the desk.
 
+9. **Whole objects from mask tracks, and the real room around a clean desk
+   (`recon/instances.py: track_lift`, `environment="room"`, the default).** Associating masks by 3D
+   centroid had split laptops into lid and keyboard and made duplicates. Now each eroded mask in each
+   frame claims the dense points it sees. Masks of one class that share most of their points (overlap
+   divided by the larger mask, so one mask covering two laptops cannot bridge them) form a track, and
+   points join the track that contains them in most views that see them. On this desk that gives
+   exactly the four laptops, whole, plus bottles, mouse and phone. Shiny cans with few stereo points
+   keep their mesh instances and silhouette hulls. Objects with enough points (400 static, 3000
+   movable) are rebuilt by screened Poisson and baked at full resolution. The room is a room box
+   textured with the per-texel median of the full-resolution frames, with people (YOLO "person",
+   dilated) excluded, so the chairs, blinds, pillar and carpet are there and the hackathon crowd is
+   not. The desk, objects and enhancement stay as in the studio scene; `environment="studio"` gives
+   the synthetic checker world. The observer camera stays within the region the video was filmed
+   from, where the backdrop is right.
+
+![the twin in its room](docs/desk_hq_room.jpg)
+
 Measured against the video at its own camera poses (`realsim validate`):
 
 | | PSNR | SSIM |
@@ -260,6 +277,7 @@ Measured against the video at its own camera poses (`realsim validate`):
 | + object parse (visual hulls) | 16.3 dB | 0.58 |
 | studio environment, half-res stereo (room deliberately not reproduced) | 9.1 dB | 0.35 |
 | studio environment, full-res stereo + refinement | 10.9 dB | 0.45 |
+| room environment (people masked), mask tracks | 16.1 dB | 0.57 |
 
 With the studio environment, the whole-frame PSNR/SSIM against the video (9.1 dB / 0.35) is no
 longer meaningful, because the room is deliberately not reproduced. Compare the desk region, or use

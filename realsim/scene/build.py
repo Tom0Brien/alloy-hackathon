@@ -83,7 +83,7 @@ def _object_faces(page: dict, cl, h: float, top: float) -> np.ndarray:
 
 
 def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas: int = 2048,
-                environment: str = "studio") -> SceneSpec:
+                environment: str = "room") -> SceneSpec:
     recon = Reconstruction.load(run.recon_npz)
     al = read_json(run.recon / "alignment.json")
     room = trimesh.load(run.recon / "mesh_room.ply", process=False)
@@ -182,7 +182,7 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     refined_pts = None
     dense_lab = None
     hires = None
-    if pages is not None and detections is not None and environment == "studio":
+    if pages is not None and detections is not None and environment in ("studio", "room"):
         from realsim.scene.refine import hires_recon, label_points, load_dense_cloud
 
         dense = load_dense_cloud(run)
@@ -206,7 +206,7 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
             model.volume = float(np.pi * r_ * r_ * H_)
         size = model.mesh_local.extents
         label = labels[k] if k < len(labels) else None
-        if environment == "studio" and pages is not None and label in ("book",) and model.height < 0.05:
+        if environment in ("studio", "room") and pages is not None and label in ("book",) and model.height < 0.05:
             # A sheet of paper or a flat notebook is part of the desk's clean texture, not an object.
             log.setdefault("flattened", []).append(oid)
             pairs.append((cl, h + 0.025))
@@ -272,7 +272,8 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
         geoms, how = om.collision_geoms(model, assets, oid, use_coacd and (dynamic or crowding))
         body = homogeneous(quat_to_mat(yaw_quat(model.yaw)), model.pos)
         surf = None
-        if dense_lab is not None and not dynamic and np.count_nonzero(dense_lab == k) >= 2000:
+        n_own = np.count_nonzero(dense_lab == k) if dense_lab is not None else 0
+        if dense_lab is not None and n_own >= (3000 if dynamic else 400):
             from realsim.scene.refine import object_surface
 
             surf, rinfo = object_surface(dense_P[dense_lab == k], dense_N[dense_lab == k], h)
@@ -331,7 +332,7 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
         pairs.append((cl, objects[-1].pos[2] + objects[-1].half_extents()[2]))
 
     # Room obstacles (chairs, cabinets) belong to the captured room; the studio environment has none.
-    for k, cl in enumerate(seg.obstacles if (pages is None or environment != "studio") else []):
+    for k, cl in enumerate(seg.obstacles if (pages is None or environment not in ("studio", "room")) else []):
         z0, z1 = 0.0, cl.z_max
         objects.append(ObjectSpec(id=f"static_{k:02d}", label="obstacle", role="static",
                                   collision=[_rect_box(cl.rect, z0, z1)],
@@ -365,7 +366,7 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     work_bg = trimesh.util.concatenate([work_cut] + patches)
     bg_meshes, bg_textures = [], []
     bake_sets = (("room", room_cut, 80_000), ("work_surface", work_bg, 60_000))
-    if pages is not None and environment == "studio":
+    if pages is not None and environment in ("studio", "room"):
         # Clean-up (scene/cleanup.py): a flat desk with a median-of-views texture and a plain frame, the
         # things on the desk that are not objects (cables, chargers) as cleaned mesh pieces, and a
         # standard simulation environment instead of the room.
@@ -425,6 +426,24 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
             bg_textures.append(f"assets/{page['texture']}")
             n_items += len(sel)
         log["desk_items_faces"] = n_items
+        if environment == "room":
+            # The real room around the cleaned desk: a room box textured with the per-texel median of
+            # the full-resolution frames, with people masked out (they walk through the capture).
+            from realsim.recon.instances import detect_people
+            from realsim.scene.backdrop import build_backdrop
+            from realsim.scene.refine import hires_recon
+
+            if hires is None:
+                hires = hires_recon(run, recon, every=3)
+            people = detect_people(hires)
+            H_ = recon.images.shape[1]
+            fallback = {"ceiling": recon.images[:, : H_ // 8].reshape(-1, 3).mean(0).astype(int).tolist()}
+            bd_meshes, bd_textures, bd_info = build_backdrop(hires, np.asarray(room.vertices), rect, assets,
+                                                             fallback=fallback, exclude=people, texel=0.004)
+            bd_info["people_masked_frames"] = int(sum(m.any() for m in people.values()))
+            log["backdrop"] = bd_info
+            bg_meshes += bd_meshes
+            bg_textures += bd_textures
         bake_sets = ()
     elif pages is not None:
         # Photogrammetry: the textured MVS mesh is the background as-is (minus the objects, which carry
@@ -476,8 +495,9 @@ def build_scene(run: Run, name: str | None = None, use_coacd: bool = True, atlas
     H = recon.images.shape[1]
     sky_top = (recon.images[:, : H // 3].reshape(-1, 3).mean(0) / 255).round(3).tolist()
     sky_bottom = (recon.images[:, 2 * H // 3:].reshape(-1, 3).mean(0) / 255).round(3).tolist()
-    if pages is not None and environment == "studio":
-        background.notes = "standard simulation environment (sky, checker ground plane at z=0) + desk items"
+    if pages is not None and environment in ("studio", "room"):
+        background.notes = ("standard simulation environment (sky, checker ground plane at z=0) + desk items"
+                            if environment == "studio" else "photographic room box (people masked) + desk items")
     spec = SceneSpec(name=name or run.root.name, background=background, objects=objects, lights=lights,
                      environment=environment if pages is not None else "photo",
                      sky_top=sky_top, sky_bottom=sky_bottom)
